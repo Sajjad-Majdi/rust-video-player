@@ -1,0 +1,7 @@
+target/
+__pycache__/
+Executables/
+Source Code/vendor/*.dll
+Source Code/vendor/include/
+Source Code/installer/manifest-vp.json
+subtitle-keys.json

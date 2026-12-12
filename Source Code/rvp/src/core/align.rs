@@ -1,0 +1,515 @@
+//! Matches subtitle times to the speech in the audio: one offset, a frame rate change, and offset changes in the
+//! middle of the film (cut or added scenes). Own code, no dependency.
+
+use std::f32::consts::PI;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::subfile::Cue;
+
+/// One bin of the speech track.
+pub const BIN_S: f64 = 0.02;
+
+// ---------------------------------------------------------------- speech detection
+
+/// Speech score per 20 ms bin from mono 16-bit audio. Streams: keeps only one f32 per bin.
+pub struct Vad {
+    bin_len: usize,
+    n: usize,
+    sum: f32,
+    hp: (f32, f32),
+    lp: f32,
+    a_hp: f32,
+    a_lp: f32,
+    db: Vec<f32>,
+}
+
+impl Vad {
+    pub fn new(rate: u32) -> Self {
+        let dt = 1.0 / rate as f32;
+        let rc = |f: f32| 1.0 / (2.0 * PI * f);
+        Self {
+            bin_len: (rate as f64 * BIN_S) as usize,
+            n: 0,
+            sum: 0.0,
+            hp: (0.0, 0.0),
+            lp: 0.0,
+            a_hp: rc(250.0) / (rc(250.0) + dt),
+            a_lp: dt / (rc(3000.0) + dt),
+            db: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, pcm: &[i16]) {
+        for &s in pcm {
+            let x = s as f32 / 32768.0;
+            let h = self.a_hp * (self.hp.1 + x - self.hp.0);
+            self.hp = (x, h);
+            self.lp += self.a_lp * (h - self.lp);
+            self.sum += self.lp * self.lp;
+            self.n += 1;
+            if self.n == self.bin_len {
+                self.db.push(10.0 * (self.sum / self.n as f32 + 1e-9).log10());
+                self.n = 0;
+                self.sum = 0.0;
+            }
+        }
+    }
+
+    pub fn bins(&self) -> usize {
+        self.db.len()
+    }
+
+    /// 0..1 per bin: how far the voice band rises over the local background (5 s minimum, smoothed).
+    pub fn finish(self) -> Vec<f32> {
+        let n = self.db.len();
+        let win = (5.0 / BIN_S) as usize;
+        let mut smooth = self.db.clone();
+        for i in 1..n {
+            smooth[i] = smooth[i - 1] * 0.8 + self.db[i] * 0.2;
+        }
+        let mins: Vec<f32> = smooth.chunks(win).map(|c| c.iter().copied().fold(f32::MAX, f32::min)).collect();
+        (0..n)
+            .map(|i| {
+                let k = i / win;
+                let floor = mins[k.saturating_sub(1)..(k + 2).min(mins.len())].iter().copied().fold(f32::MAX, f32::min).max(-65.0);
+                ((smooth[i] - floor - 6.0) / 14.0).clamp(0.0, 1.0)
+            })
+            .collect()
+    }
+}
+
+/// Speech track of a subtitle that is already in time (used as the reference instead of audio).
+pub fn track_from_cues(cues: &[Cue]) -> Vec<f32> {
+    let end = cues.iter().fold(0.0f64, |a, c| a.max(c.end));
+    let mut v = vec![0.0; (end / BIN_S) as usize + 1];
+    for c in cues {
+        let (a, b) = ((c.start.max(0.0) / BIN_S) as usize, (c.end.max(0.0) / BIN_S) as usize);
+        v[a..b.max(a)].iter_mut().for_each(|x| *x = 1.0);
+    }
+    v
+}
+
+// ---------------------------------------------------------------- matching
+
+#[derive(Debug, Clone)]
+pub struct AlignResult {
+    /// New (start, end) per cue. A line of a scene that this video does not have gets zero length.
+    pub times: Vec<(f64, f64)>,
+    pub fps_ratio: f64,
+    /// Median applied offset in seconds.
+    pub shift: f64,
+    /// Offset changes inside the film.
+    pub splits: usize,
+    /// 0..1; under 0.35 the match is not safe.
+    pub confidence: f32,
+}
+
+const RATIOS: [f64; 7] = [1.0, 25.0 / 23.976, 23.976 / 25.0, 25.0 / 24.0, 24.0 / 25.0, 24.0 / 23.976, 23.976 / 24.0];
+/// Largest offset that is searched, in seconds.
+const MAX_SHIFT: f64 = 900.0;
+
+pub fn align(cues: &[Cue], speech: &[f32], progress: &dyn Fn(f32), cancel: &AtomicBool) -> Option<AlignResult> {
+    if cues.len() < 5 || speech.len() < 500 {
+        return None;
+    }
+    let refr = center(speech);
+    let last = cues.iter().fold(0.0f64, |a, c| a.max(c.end));
+    let need = refr.len() + (last * 1.05 / BIN_S) as usize + 2;
+    let size = need.next_power_of_two();
+    let fft = Fft::new(size);
+    let mut spec: Vec<(f32, f32)> = refr.iter().map(|x| (*x, 0.0)).collect();
+    spec.resize(size, (0.0, 0.0));
+    fft.run(&mut spec);
+
+    // Frame rate and the single best offset.
+    let max_bin = (MAX_SHIFT / BIN_S) as i64;
+    let mut best: Option<(f64, f32, f32)> = None; // ratio, peak, z
+    for (ri, &ratio) in RATIOS.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        progress(0.05 + 0.65 * ri as f32 / RATIOS.len() as f32);
+        let mut s = vec![(0.0f32, 0.0f32); size];
+        for c in cues {
+            let a = (c.start.max(0.0) * ratio / BIN_S) as usize;
+            let b = ((c.end.max(0.0) * ratio / BIN_S) as usize).min(a + 500).min(size);
+            s[a.min(b)..b].iter_mut().for_each(|x| x.0 = 1.0);
+        }
+        fft.run(&mut s);
+        for (x, r) in s.iter_mut().zip(&spec) {
+            // conj(subtitle) * reference, conjugated once more so a forward transform inverts it
+            let re = x.0 * r.0 + x.1 * r.1;
+            let im = x.0 * r.1 - x.1 * r.0;
+            *x = (re, -im);
+        }
+        fft.run(&mut s);
+        let at = |o: i64| s[o.rem_euclid(size as i64) as usize].0 / size as f32;
+        let (mut top, mut sq, mut n) = (f32::MIN, 0.0f64, 0u32);
+        for o in -max_bin..=max_bin {
+            if o.unsigned_abs() as usize >= size / 2 {
+                continue;
+            }
+            let v = at(o);
+            sq += (v as f64).powi(2);
+            n += 1;
+            top = top.max(v);
+        }
+        let z = top / ((sq / n.max(1) as f64).sqrt() as f32).max(1e-6);
+        // The film's own speed wins unless another one is clearly better.
+        let better = best.map(|b| top > b.1 * if b.0 == 1.0 { 1.12 } else { 1.0 }).unwrap_or(true);
+        if better {
+            best = Some((ratio, top, z));
+        }
+    }
+    let (ratio, _, _) = best?;
+    progress(0.72);
+
+    let sub: Vec<(f64, f64)> = cues.iter().map(|c| (c.start * ratio, c.end.max(c.start) * ratio)).collect();
+    let mut order: Vec<usize> = (0..sub.len()).collect();
+    order.sort_by(|a, b| sub[*a].0.total_cmp(&sub[*b].0));
+    let cum: Vec<f32> = std::iter::once(0.0)
+        .chain(refr.iter().scan(0.0f64, |a, x| {
+            *a += *x as f64;
+            Some(*a as f32)
+        }))
+        .collect();
+    let sum = |a: f64, b: f64| {
+        let i = |t: f64| ((t / BIN_S).round().max(0.0) as usize).min(refr.len());
+        cum[i(b)] - cum[i(a)]
+    };
+    // Fit of one line at an offset: speech inside it, minus speech in the 0.3 s before it starts.
+    let gain = |i: usize, off: f64| {
+        let (a, b) = (sub[i].0 + off, sub[i].1.min(sub[i].0 + 8.0) + off);
+        sum(a, b) - 0.5 * sum(a - 0.3, a)
+    };
+
+    // Offsets that can occur at all: a grid of 60 ms.
+    const STEP: f64 = 0.06;
+    let reach = MAX_SHIFT.min(refr.len() as f64 * BIN_S * 0.6).max(30.0);
+    let k = (2.0 * reach / STEP) as usize + 1;
+    let off_of = |j: usize| -reach + j as f64 * STEP;
+
+    // A change of offset must pay for itself: about a dozen well placed lines.
+    let mut global = vec![0.0f32; k];
+    for &i in &order {
+        for (j, g) in global.iter_mut().enumerate() {
+            *g += gain(i, off_of(j));
+        }
+    }
+    let g_best = global.iter().copied().fold(f32::MIN, f32::max);
+    let spread = {
+        let m = global.iter().map(|x| x * x).sum::<f32>() / k as f32;
+        m.sqrt().max(1e-6)
+    };
+    let per_line = (spread / (order.len() as f32).sqrt()).max(g_best / order.len() as f32).max(1e-3);
+    let penalty = 14.0 * per_line;
+    progress(0.8);
+
+    let mut score = vec![0.0f32; k];
+    let words = k.div_ceil(64);
+    let mut jumped = vec![0u64; words * order.len()];
+    let mut from = vec![0u32; order.len()];
+    for (n, &i) in order.iter().enumerate() {
+        if n % 64 == 0 {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            progress(0.8 + 0.17 * n as f32 / order.len() as f32);
+        }
+        let (bj, bv) = score.iter().copied().enumerate().fold((0, f32::MIN), |a, (j, v)| if v > a.1 { (j, v) } else { a });
+        from[n] = bj as u32;
+        let floor = bv - penalty;
+        let bits = &mut jumped[n * words..(n + 1) * words];
+        for (j, s) in score.iter_mut().enumerate() {
+            if *s < floor {
+                *s = floor;
+                bits[j / 64] |= 1 << (j % 64);
+            }
+            *s += gain(i, off_of(j));
+        }
+    }
+    let mut j = (0..k).max_by(|a, b| score[*a].total_cmp(&score[*b])).unwrap_or(0);
+    let mut offs = vec![0.0f64; order.len()];
+    for n in (0..order.len()).rev() {
+        offs[n] = off_of(j);
+        if n > 0 && jumped[n * words + j / 64] >> (j % 64) & 1 == 1 {
+            j = from[n] as usize;
+        }
+    }
+
+    // Segments with one offset each; fine tune every one to 20 ms.
+    let mut segs: Vec<(usize, usize, f64)> = Vec::new();
+    for (n, o) in offs.iter().enumerate() {
+        match segs.last_mut() {
+            Some(s) if (s.2 - o).abs() < 0.2 => s.1 = n + 1,
+            _ => segs.push((n, n + 1, *o)),
+        }
+    }
+    for s in segs.iter_mut() {
+        let fit = |o: f64| order[s.0..s.1].iter().map(|i| gain(*i, o)).sum::<f32>();
+        let base = s.2;
+        let mut top = (fit(base), base);
+        for d in -15..=15 {
+            let o = base + d as f64 * BIN_S;
+            let v = fit(o);
+            if v > top.0 {
+                top = (v, o);
+            }
+        }
+        s.2 = top.1;
+    }
+
+    let mut times = vec![(0.0, 0.0); cues.len()];
+    for s in &segs {
+        for &i in &order[s.0..s.1] {
+            times[i] = (sub[i].0 + s.2, sub[i].1 + s.2);
+        }
+    }
+    // Where the offset drops by D the video misses D seconds of the subtitle. Find the cut that keeps the best fitting
+    // lines on both sides; the lines inside the missing part are hidden.
+    for w in segs.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let d = a.2 - b.2;
+        if d < 0.3 {
+            continue;
+        }
+        let near = |n: usize| (sub[order[n]].0 - sub[order[b.0]].0).abs() < d + 60.0;
+        let (lo, hi) = ((a.0..b.0).find(|n| near(*n)).unwrap_or(b.0), (b.0..b.1).rev().find(|n| near(*n)).unwrap_or(b.0) + 1);
+        let keep = |cut: f64, n: usize| {
+            let t = sub[order[n]];
+            if t.1 <= cut + 0.15 {
+                Some(a.2)
+            } else if t.0 >= cut + d - 0.15 {
+                Some(b.2)
+            } else {
+                None
+            }
+        };
+        let mut best = (f32::MIN, 0.0);
+        for n in lo..hi {
+            for cut in [sub[order[n]].1, sub[order[n]].0 - d] {
+                let v: f32 = (lo..hi).filter_map(|m| keep(cut, m).map(|o| gain(order[m], o))).sum();
+                if v > best.0 {
+                    best = (v, cut);
+                }
+            }
+        }
+        for n in lo..hi {
+            let i = order[n];
+            times[i] = match keep(best.1, n) {
+                Some(o) => (sub[i].0 + o, sub[i].1 + o),
+                None => (best.1 + a.2, best.1 + a.2),
+            };
+        }
+    }
+    let len = refr.len() as f64 * BIN_S;
+    for t in times.iter_mut() {
+        if t.1 <= 0.0 || t.0 >= len + 5.0 {
+            t.1 = t.0;
+        }
+        t.0 = t.0.max(0.0);
+        t.1 = t.1.max(t.0);
+    }
+
+    // How sure: total fit of the path against the spread of wrong offsets. A path of n segments could also be luck,
+    // so the bar rises with the segments.
+    let total: f32 = segs.iter().map(|s| order[s.0..s.1].iter().map(|i| gain(*i, s.2)).sum::<f32>()).sum();
+    let noise = {
+        // Typical fit of a random offset (the middle half of all offsets, so peaks do not count).
+        let mut g: Vec<f32> = global.iter().map(|x| x.abs()).collect();
+        g.sort_by(f32::total_cmp);
+        (g[k / 2] / 0.6745).max(1e-3)
+    };
+    let z = total / noise - 1.5 * (segs.len() as f32 - 1.0);
+    let confidence = ((z - 4.5) / 8.0).clamp(0.0, 1.0);
+
+    let mut sorted: Vec<f64> = segs.iter().flat_map(|s| std::iter::repeat_n(s.2, s.1 - s.0)).collect();
+    sorted.sort_by(f64::total_cmp);
+    progress(1.0);
+    Some(AlignResult { times, fps_ratio: ratio, shift: sorted[sorted.len() / 2], splits: segs.len() - 1, confidence })
+}
+
+/// Takes the local mean (30 s) away, so loud and quiet parts of a film count the same.
+fn center(v: &[f32]) -> Vec<f32> {
+    let h = (15.0 / BIN_S) as usize;
+    let mut cum = Vec::with_capacity(v.len() + 1);
+    cum.push(0.0f64);
+    v.iter().for_each(|x| cum.push(cum[cum.len() - 1] + *x as f64));
+    (0..v.len())
+        .map(|i| {
+            let (a, b) = (i.saturating_sub(h), (i + h).min(v.len()));
+            v[i] - ((cum[b] - cum[a]) / (b - a) as f64) as f32
+        })
+        .collect()
+}
+
+/// Radix-2 FFT, in place.
+struct Fft {
+    tw: Vec<(f32, f32)>,
+}
+
+impl Fft {
+    fn new(n: usize) -> Self {
+        let tw = (0..n / 2)
+            .map(|i| {
+                let a = -2.0 * std::f64::consts::PI * i as f64 / n as f64;
+                (a.cos() as f32, a.sin() as f32)
+            })
+            .collect();
+        Self { tw }
+    }
+
+    fn run(&self, x: &mut [(f32, f32)]) {
+        let n = x.len();
+        let bits = n.trailing_zeros();
+        for i in 0..n {
+            let j = i.reverse_bits() >> (usize::BITS - bits);
+            if j > i {
+                x.swap(i, j);
+            }
+        }
+        let mut len = 2;
+        while len <= n {
+            let (half, step) = (len / 2, n / len);
+            for block in x.chunks_exact_mut(len) {
+                let (lo, hi) = block.split_at_mut(half);
+                for i in 0..half {
+                    let (wr, wi) = self.tw[i * step];
+                    let (a, b) = (lo[i], hi[i]);
+                    let t = (b.0 * wr - b.1 * wi, b.0 * wi + b.1 * wr);
+                    lo[i] = (a.0 + t.0, a.1 + t.1);
+                    hi[i] = (a.0 - t.0, a.1 - t.1);
+                }
+            }
+            len *= 2;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn f(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// Dialogue like a film: bursts of lines with pauses, about 20 lines a minute.
+    fn film(n: usize, seed: u64) -> Vec<Cue> {
+        let mut r = Rng(seed);
+        let mut t = 40.0;
+        (0..n)
+            .map(|_| {
+                t += if r.f() < 0.12 { 5.0 + r.f() * 30.0 } else { 0.1 + r.f() * 1.2 };
+                let c = Cue { start: t, end: t + 0.8 + r.f() * 2.6 };
+                t = c.end;
+                c
+            })
+            .collect()
+    }
+
+    /// Imperfect speech track: 20% of the lines are missed, 25% of the bins are noise.
+    fn speech(cues: &[Cue], seed: u64) -> Vec<f32> {
+        let mut r = Rng(seed);
+        let heard: Vec<Cue> = cues.iter().copied().filter(|_| r.f() > 0.2).collect();
+        let mut v = track_from_cues(&heard);
+        v.iter_mut().for_each(|x| {
+            if r.f() < 0.25 {
+                *x = r.f() as f32
+            }
+        });
+        v
+    }
+
+    fn run(sub: &[Cue], sp: &[f32]) -> AlignResult {
+        align(sub, sp, &|_| {}, &AtomicBool::new(false)).unwrap()
+    }
+
+    fn worst(r: &AlignResult, want: &[Cue], skip: std::ops::Range<usize>) -> f64 {
+        (0..want.len()).filter(|i| !skip.contains(i)).map(|i| (r.times[i].0 - want[i].start).abs()).fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn constant_shift_has_no_splits() {
+        let truth = film(700, 7);
+        let sub: Vec<Cue> = truth.iter().map(|c| Cue { start: c.start - 2.5, end: c.end - 2.5 }).collect();
+        let r = run(&sub, &speech(&truth, 3));
+        assert_eq!((r.splits, r.fps_ratio), (0, 1.0));
+        assert!((r.shift - 2.5).abs() < 0.06, "{}", r.shift);
+        assert!(r.confidence > 0.8, "{}", r.confidence);
+    }
+
+    #[test]
+    fn frame_rate_change() {
+        let truth = film(900, 11);
+        let k = 25.0 / 23.976;
+        let sub: Vec<Cue> = truth.iter().map(|c| Cue { start: c.start / k + 4.0, end: c.end / k + 4.0 }).collect();
+        let r = run(&sub, &speech(&truth, 5));
+        assert!((r.fps_ratio - k).abs() < 1e-6, "{}", r.fps_ratio);
+        assert!(worst(&r, &truth, 0..0) < 0.15);
+        assert_eq!(r.splits, 0);
+    }
+
+    #[test]
+    fn added_scene_moves_the_rest() {
+        // The video has 42 s more after line 300.
+        let sub = film(800, 21);
+        let truth: Vec<Cue> =
+            sub.iter().enumerate().map(|(i, c)| if i < 300 { *c } else { Cue { start: c.start + 42.0, end: c.end + 42.0 } }).collect();
+        let r = run(&sub, &speech(&truth, 9));
+        assert_eq!(r.splits, 1);
+        assert!(worst(&r, &truth, 298..302) < 0.1, "{}", worst(&r, &truth, 298..302));
+    }
+
+    #[test]
+    fn cut_scenes_hide_their_lines() {
+        // The video misses lines 400..415 and lines 600..610 of the subtitle.
+        let sub = film(900, 33);
+        let gap1 = sub[415].start - sub[400].start;
+        let gap2 = sub[610].start - sub[600].start;
+        let at = |i: usize| if i < 400 { 0.0 } else if i < 600 { -gap1 } else { -gap1 - gap2 };
+        let truth: Vec<Cue> = sub.iter().enumerate().map(|(i, c)| Cue { start: c.start + at(i), end: c.end + at(i) }).collect();
+        let heard: Vec<Cue> =
+            truth.iter().enumerate().filter(|(i, _)| !(400..415).contains(i) && !(600..610).contains(i)).map(|(_, c)| *c).collect();
+        let r = run(&sub, &speech(&heard, 13));
+        assert_eq!(r.splits, 2);
+        let bad = (0..900)
+            .filter(|i| !(398..417).contains(i) && !(598..612).contains(i))
+            .filter(|i| (r.times[*i].0 - truth[*i].start).abs() > 0.15)
+            .count();
+        assert_eq!(bad, 0);
+        let hidden = (400..415).filter(|i| r.times[*i].1 <= r.times[*i].0).count();
+        assert!(hidden >= 12, "{hidden}");
+    }
+
+    #[test]
+    fn wrong_film_is_not_trusted() {
+        for seed in 1..6 {
+            let r = run(&film(700, 100 + seed), &speech(&film(700, 500 + seed), seed));
+            assert!(r.confidence < 0.35, "{} splits {}", r.confidence, r.splits);
+        }
+    }
+
+    #[test]
+    fn vad_hears_a_tone_burst() {
+        let mut v = Vad::new(8000);
+        let mut r = Rng(3);
+        let pcm: Vec<i16> = (0..8000 * 12)
+            .map(|i| {
+                let on = (i / 8000) % 4 == 2;
+                let t = i as f32 / 8000.0;
+                ((r.f() as f32 - 0.5) * 80.0 + if on { (2.0 * PI * 700.0 * t).sin() * 6000.0 } else { 0.0 }) as i16
+            })
+            .collect();
+        v.push(&pcm);
+        let s = v.finish();
+        assert_eq!(s.len(), 600);
+        assert!(s[125] > 0.9 && s[325] > 0.9 && s[60] < 0.1 && s[270] < 0.1);
+    }
+}
