@@ -1,14 +1,15 @@
 //! Popups (Speed, Audio & subtitles, File menu, More) and the Settings sheet.
 
 use super::anim::{ease, Clock, Ease};
-use super::draw::{keycap, tw, SHEET_W};
+use super::draw::{keycap, sheet_rect, tw};
 use super::gfx::{ic, P, W_REG, W_SEMI};
-use super::lists::langs_text;
 use super::theme::{palette, C, MIDNIGHT, FROST, THEME_IDS, THEME_NAMES, WHITE};
 use super::*;
 use rust_video_player::core::keymap::SHORTCUT_GROUPS;
+use rust_video_player::core::settings::VIDEO_FITS;
 
 const ROW_H: f32 = 36.0;
+pub(super) const FIT_NAMES: [&str; 4] = ["Fit", "Fill", "Stretch", "Original size"];
 const HEAD_H: f32 = 30.0;
 const SEP_H: f32 = 9.0;
 const DELAY_H: f32 = 40.0;
@@ -35,6 +36,16 @@ pub(super) enum RowKind {
     Note(char, bool),
     /// Online result. state: 0 ready, 1 downloading, 2 loaded.
     Hit { kind: u8, state: u8 },
+    /// Results of one language (its code): three are seen, the rest scrolls. The text of a row's `id` names the result.
+    Hits(String, Vec<(String, RowSpec)>),
+    /// Name of a language, how many results, and whether more are on their way.
+    LangHead(usize, bool),
+    /// "Find online" and, beside it, a file of this PC.
+    Get,
+    /// "Audio" with the button for a sound file.
+    AudioHead,
+    /// Two drawn ways to show the picture: index of the first one, index of the one in use.
+    Fits(u8, u8),
 }
 
 #[derive(Clone)]
@@ -48,11 +59,15 @@ pub(super) struct RowSpec {
 
 impl RowSpec {
     fn h(&self) -> f32 {
-        match self.kind {
+        match &self.kind {
             RowKind::Header => HEAD_H,
             RowKind::Sep => SEP_H,
-            RowKind::Delay | RowKind::Slot | RowKind::Progress(_) => DELAY_H,
-            RowKind::Note(..) | RowKind::Hit { .. } => 46.0,
+            RowKind::Hits(_, v) => super::lists::hits_height(v.len()),
+            RowKind::LangHead(..) => 34.0,
+            RowKind::Get => 50.0,
+            RowKind::Fits(..) => super::lists::FIT_H,
+            RowKind::Delay | RowKind::Slot | RowKind::AudioHead | RowKind::Progress(_) => DELAY_H,
+            RowKind::Note(..) | RowKind::Hit { .. } => super::lists::HIT_H,
             _ => ROW_H,
         }
     }
@@ -69,6 +84,16 @@ pub(super) fn row(id: Id, label: impl Into<String>, detail: impl Into<String>, s
         sel,
         kind,
     }
+}
+
+/// Place of the chosen way in `VIDEO_FITS`.
+pub(super) fn fit_index(s: &Settings) -> usize {
+    VIDEO_FITS.iter().position(|f| *f == s.video_fit).unwrap_or(0)
+}
+
+fn fit_rows(data: &UiData) -> Vec<RowSpec> {
+    let cur = fit_index(data.settings) as u8;
+    [0, 2].map(|i| row(Id::None, "", "", false, RowKind::Fits(i, cur))).into()
 }
 
 fn audio_detail(codec: Option<&str>, ch: Option<u32>, title: &str, label: &str) -> String {
@@ -126,8 +151,7 @@ impl S {
             v.push(row(Id::Row(G_SUB, (i + 1) as u16), label, detail, here(t), RowKind::Pick));
         }
         v.push(row(Id::None, "", "", false, RowKind::Sep));
-        v.push(row(Id::SubFind, "Find online", langs_text(&data.settings.preferred_sub_langs), false, RowKind::Nav));
-        v.push(row(Id::Row(G_SUB, (st.subtitle_tracks.len() + 1) as u16), "Add subtitle file\u{2026}", "", false, RowKind::Action(ic::ADD)));
+        v.push(row(Id::SubFind, "Find online", "", false, RowKind::Get));
         if st.subtitle_tracks.iter().any(|t| t.selected) && st.subtitle_tracks.iter().any(|t| t.selected_top) {
             v.push(row(Id::SubSwap, "Swap top and bottom", "", false, RowKind::Action(ic::SWAP)));
         }
@@ -139,10 +163,17 @@ impl S {
     }
 
     fn audio_rows(&self, st: &PlayerState) -> Vec<RowSpec> {
-        let mut v = vec![row(Id::None, "Audio", "", false, RowKind::Header)];
+        let mut v = vec![row(Id::AudioFile, "Audio", "", false, RowKind::AudioHead)];
+        if st.audio_tracks.is_empty() {
+            v.push(row(Id::None, "This video has no sound", "", false, RowKind::Status(false)));
+        }
         for (i, t) in st.audio_tracks.iter().enumerate() {
             let label = track_label(&t.title, t.lang.as_deref(), t.id);
-            let detail = audio_detail(t.codec.as_deref(), t.channels, &t.title, &label);
+            let detail = match &t.external_path {
+                Some(p) if label != t.title => file_name(p),
+                Some(_) => String::new(),
+                None => audio_detail(t.codec.as_deref(), t.channels, &t.title, &label),
+            };
             v.push(row(Id::Row(G_AUDIO, i as u16), label, detail, t.selected, RowKind::Pick));
         }
         v
@@ -156,11 +187,16 @@ impl S {
         ]
     }
 
-    fn more_rows(&self, st: &PlayerState, page: u8) -> Vec<RowSpec> {
+    fn more_rows(&self, st: &PlayerState, data: &UiData, page: u8) -> Vec<RowSpec> {
         match page {
             1 => {
                 let mut v = vec![row(Id::MoreBack, "Speed", "", false, RowKind::Back)];
                 v.extend(self.speed_rows(st));
+                v
+            }
+            2 => {
+                let mut v = vec![row(Id::MoreBack, "Picture size", "", false, RowKind::Back)];
+                v.extend(fit_rows(data));
                 v
             }
             _ => {
@@ -175,7 +211,10 @@ impl S {
                         v.push(row(Id::Row(G_MORE, 1), "Next file", "N", false, RowKind::Action(ic::NEXT)));
                     }
                 }
-                v.push(row(Id::Row(G_MORE, 2), "Speed", fmt_speed(st.speed), false, RowKind::Nav));
+                v.push(row(Id::Row(G_MORE, 4), "Picture size", FIT_NAMES[fit_index(data.settings)], false, RowKind::Nav));
+                if eq_w < 600.0 {
+                    v.push(row(Id::Row(G_MORE, 2), "Speed", fmt_speed(st.speed), false, RowKind::Nav));
+                }
                 v
             }
         }
@@ -216,23 +255,21 @@ impl S {
         // Columns of rows.
         let cols: Vec<Vec<RowSpec>> = match pop.kind {
             PopKind::Speed => vec![self.speed_rows(st)],
+            PopKind::Fit => vec![fit_rows(data)],
             PopKind::File => vec![self.file_rows()],
-            PopKind::More => vec![self.more_rows(st, pop.page)],
+            PopKind::More => vec![self.more_rows(st, data, pop.page)],
             PopKind::List => Vec::new(),
             PopKind::Av if pop.page == 1 => vec![self.online_rows(data)],
             PopKind::Av if pop.page == 2 => vec![self.lang_rows(data)],
             PopKind::Av => {
-                if st.audio_tracks.len() > 1 {
-                    vec![self.audio_rows(st), self.sub_rows(st, data)]
-                } else {
-                    vec![self.sub_rows(st, data)]
-                }
+                vec![self.audio_rows(st), self.sub_rows(st, data)]
             }
         };
         let col_w: f32 = match pop.kind {
             PopKind::Speed => 160.0,
             PopKind::File => 250.0,
-            PopKind::More => 236.0,
+            PopKind::Fit => 316.0,
+            PopKind::More => [236.0, 236.0, 316.0][pop.page.min(2) as usize],
             PopKind::Av => [280.0, 430.0, 240.0][pop.page.min(2) as usize],
             PopKind::List => 0.0,
         };
@@ -261,6 +298,7 @@ impl S {
             _ => {
                 let id = match pop.kind {
                     PopKind::Speed => Id::SpeedBtn,
+                    PopKind::Fit => Id::FitBtn,
                     PopKind::Av => Id::AvBtn,
                     _ => Id::MoreBtn,
                 };
@@ -522,6 +560,8 @@ impl S {
                 }
                 self.close_popup(now);
             }
+            // Stays open: the film behind shows what it does.
+            Id::Row(G_FIT, i) => self.update_settings(data, |s| s.video_fit = VIDEO_FITS[(i as usize).min(3)].into(), out),
             Id::Row(G_AUDIO, i) => {
                 if let Some(t) = st.audio_tracks.get(i as usize) {
                     if !t.selected {
@@ -534,10 +574,6 @@ impl S {
                 if let Some(t) = st.subtitle_tracks.get(i as usize - 1) {
                     out.push(Command::SelectSubIn { slot: self.sub_slot, id: Some(t.id) });
                 }
-            }
-            Id::Row(G_SUB, _) => {
-                self.close_popup(now);
-                out.push(Command::AddSubDialogIn { slot: self.sub_slot });
             }
             Id::Row(G_FILE, i) => {
                 self.close_popup(now);
@@ -562,6 +598,7 @@ impl S {
                 3 => {
                     self.toggle_drawer(now);
                 }
+                4 => self.popup_page(2, 1.0, now),
                 _ => {
                     if let Some(pop) = &mut self.pop {
                         pop.page = 1;
@@ -599,6 +636,18 @@ impl S {
 
     // ------------------------------------------------------------ settings sheet
 
+    /// Round close button of a side panel.
+    pub(super) fn close_x(&mut self, p: &mut P, c: &Clock, id: Id, r: R) {
+        let pal = p.pal;
+        let (hv, pr) = self.hp(id, c);
+        p.push_scale(1.0 - 0.1 * pr, r.cx(), r.cy());
+        p.fill_circle(r.cx(), r.cy(), 15.0, pal.t1.with_a(0.05 + 0.07 * hv));
+        p.push(super::gfx::Xf::rot_at(90.0 * hv * p.mot, r.cx(), r.cy()));
+        p.icon(ic::CANCEL, r.cx(), r.cy(), 11.0, pal.t2);
+        p.pop();
+        p.pop();
+    }
+
     pub(super) fn draw_sheet(&mut self, p: &mut P, st: &PlayerState, data: &UiData, c: &Clock) {
         let t = self.sheet_tw.get(c);
         if t <= 0.005 {
@@ -608,11 +657,7 @@ impl S {
         let pal = p.pal;
         let now = c.now;
         let (w, h) = (p.w, p.h);
-        let narrow = w < 720.0;
-        let sw = if narrow { w - 24.0 } else { SHEET_W };
-        let sx = w - 12.0 - sw;
-        let sy = 44.0;
-        let sh = (h - sy - 12.0).max(120.0);
+        let (sx, sy, sw, sh) = sheet_rect(w, h);
         let live = self.sheet_open && t > 0.5;
         p.push_alpha(t);
         p.push_move(24.0 * (1.0 - t), 0.0);
@@ -642,13 +687,7 @@ impl S {
             }
         }
         let cr = R::new(sx + sw - 16.0 - 32.0, sy + 14.0, 32.0, 32.0);
-        let (hv, pr) = self.hp(Id::SheetClose, c);
-        p.push_scale(1.0 - 0.1 * pr, cr.cx(), cr.cy());
-        p.fill_circle(cr.cx(), cr.cy(), 15.0, pal.t1.with_a(0.05 + 0.07 * hv));
-        p.push(super::gfx::Xf::rot_at(90.0 * hv * p.mot, cr.cx(), cr.cy()));
-        p.icon(ic::CANCEL, cr.cx(), cr.cy(), 11.0, pal.t2);
-        p.pop();
-        p.pop();
+        self.close_x(p, c, Id::SheetClose, cr);
         if live {
             self.hit(cr, Id::SheetClose, true);
         }
@@ -726,7 +765,7 @@ impl S {
     }
 
     /// Visible part of a rect inside the body (for hit testing).
-    fn clip_hit(&mut self, r: R, body: R, id: Id, focus: bool) {
+    pub(super) fn clip_hit(&mut self, r: R, body: R, id: Id, focus: bool) {
         let top = r.y.max(body.y);
         let bot = r.b().min(body.b());
         if bot - top > 6.0 {
@@ -842,27 +881,44 @@ impl S {
             }
             best
         });
-        let style_i = if s.subtitle_style == "box" { 1 } else { 0 };
-        let has = |l: &str| s.preferred_sub_langs.iter().any(|x| x == l);
-        let lang_i = match (has("fa"), has("en")) {
-            (true, false) => 0,
-            (false, true) => 1,
-            _ => 2,
-        };
-        let segs: [(&str, &[&str], usize); 3] = [
-            ("Size", &["S", "M", "L", "XL"], size_i),
-            ("Style", &["Outline", "Box"], style_i),
-            ("Languages", &["Persian", "English", "Both"], lang_i),
-        ];
-        for (ri, (label, opts, sel)) in segs.iter().enumerate() {
-            let r = R::new(x - 8.0, y, iw + 16.0, 48.0);
-            if ri > 0 {
-                p.fill_rect(r.x + 8.0, r.y, r.w - 16.0, 1.0, pal.hair);
-            }
-            p.text_v(label, x, r.cy(), 13.5, W_REG, pal.t1, iw * 0.45);
-            self.segmented(p, c, ri as u8, opts, *sel, r.r() - 8.0, r.cy(), body, live);
-            y += 48.0;
+        let line = |p: &mut P, r: R| p.fill_rect(r.x + 8.0, r.y, r.w - 16.0, 1.0, pal.hair);
+        let row_at = |y: f32| R::new(x - 8.0, y, iw + 16.0, 48.0);
+
+        let r = row_at(y);
+        p.text_v("Size", x, r.cy(), 13.5, W_REG, pal.t1, iw * 0.45);
+        self.segmented(p, c, 0, &["S", "M", "L", "XL"], size_i, r.r() - 8.0, r.cy(), body, live);
+        y += 48.0;
+        let r = row_at(y);
+        line(p, r);
+        p.text_v("Color", x, r.cy(), 13.5, W_REG, pal.t1, iw * 0.4);
+        self.swatches(p, c, 0, &subs::COLORS, &s.subtitle_color, r.r() - 8.0, r.cy(), body, live);
+        y += 48.0;
+        let r = row_at(y);
+        line(p, r);
+        p.text_v("Background", x, r.cy(), 13.5, W_REG, pal.t1, iw * 0.4);
+        self.swatches(p, c, 1, &subs::BACKS, &s.subtitle_back, r.r() - 8.0, r.cy(), body, live);
+        y += 48.0;
+        // Only with a background: the row unfolds.
+        let on = !s.subtitle_back.is_empty();
+        let ot = tw(&mut self.item_w, Id::Swatch(1, 255), if on { 1.0 } else { 0.0 });
+        ot.out(if on { 1.0 } else { 0.0 }, now, 0.22);
+        let k = ot.get(c);
+        if k > 0.01 {
+            let r = row_at(y);
+            p.clip(r.x, r.y, r.w, 48.0 * k);
+            p.push_alpha(k);
+            p.push_move(0.0, -12.0 * (1.0 - k));
+            line(p, r);
+            self.slider_row(p, c, subs::SL_OPACITY, "Opacity", r, data, body, live && k > 0.9);
+            p.pop();
+            p.pop_alpha();
+            p.unclip();
+            y += 48.0 * k;
         }
+        let r = row_at(y);
+        line(p, r);
+        self.slider_row(p, c, subs::SL_DISTANCE, "Distance from edge", r, data, body, live);
+        y += 48.0;
         let r = R::new(x - 8.0, y, iw + 16.0, 48.0);
         self.switch_row(p, c, Id::Switch(4), r, "Offer subtitles found online", s.suggest_online_subs, true);
         if live {

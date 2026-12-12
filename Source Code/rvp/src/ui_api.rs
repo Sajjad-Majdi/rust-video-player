@@ -57,6 +57,8 @@ pub struct UiData<'a> {
     /// Titles of the playlist in play order (`PlayerState::playlist_index` is the current one).
     pub playlist: &'a [String],
     pub update: &'a UpdateView,
+    /// Subtitle lines the UI draws now: bottom, top ("" = none).
+    pub sub_text: &'a [String; 2],
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -93,6 +95,8 @@ pub struct UpdateView {
 /// One online subtitle result as the UI shows it.
 #[derive(Debug, Clone, Default)]
 pub struct HitView {
+    /// Names the result, the same in every later list.
+    pub key: String,
     /// Release name the subtitle was made for.
     pub release: String,
     /// ISO 639-1.
@@ -136,13 +140,13 @@ pub struct OnlineSubs {
     pub loaded: Vec<usize>,
     /// Errors of single providers when the others worked (shown as a quiet line).
     pub notes: Vec<String>,
+    /// Languages that can still get more results.
+    pub pending: Vec<String>,
     pub sync: SyncState,
     /// Place of the subtitle that `sync` is about.
     pub sync_slot: rust_video_player::SubSlot,
     /// Best hit offered on the suggestion card (index into `hits`).
     pub suggestion: Option<usize>,
-    /// Keys are missing for every provider: the feature is off.
-    pub unavailable: bool,
 }
 
 pub struct PaintCx<'a> {
@@ -200,8 +204,6 @@ pub struct PaintResult {
     pub wake_at: Option<f64>,
     /// Hide the mouse cursor while it is over the client area (idle while playing).
     pub hide_cursor: bool,
-    /// Width on the right taken by the playlist drawer (DIP): the host makes the video narrower by it.
-    pub drawer: f32,
 }
 
 /// What a point of the client area is, for WM_NCHITTEST of the custom frame.

@@ -49,6 +49,11 @@ pub enum PipeCommand {
         seconds: f64,
     },
     Audio(i64),
+    AudioAdd(PathBuf),
+    /// Index into `VIDEO_FITS`.
+    Fit(usize),
+    /// The lines the player draws now.
+    SubText,
     Next,
     Prev,
     PlMove {
@@ -73,7 +78,8 @@ pub enum PipeCommand {
     Fullscreen(Option<bool>),
     /// Test only: resize the (hidden) window to w x h pixels from inside the App borrow.
     Resize(i32, i32),
-    Shot(PathBuf),
+    /// `window`: the video window as it is, with bars and cuts; else the frame of the film.
+    Shot { path: PathBuf, window: bool },
     UiShot(PathBuf),
     Key {
         vk: u16,
@@ -412,6 +418,9 @@ pub fn parse_pipe_line(line: &str) -> Result<PipeCommand, String> {
                 .map_err(|_| format!("invalid delay value: {rest}"))?;
             Ok(PipeCommand::SubDelay { slot, seconds: sec })
         }
+        "audioadd" => Ok(PipeCommand::AudioAdd(PathBuf::from(rest))),
+        "fit" => rest.parse().map(PipeCommand::Fit).map_err(|_| "fit 0..3".to_string()),
+        "subtext" => Ok(PipeCommand::SubText),
         "audio" => {
             let id: i64 = rest
                 .parse()
@@ -483,12 +492,12 @@ pub fn parse_pipe_line(line: &str) -> Result<PipeCommand, String> {
             "off" | "false" | "0" => Ok(PipeCommand::Fullscreen(Some(false))),
             _ => Err(format!("invalid fullscreen argument: {rest}")),
         },
-        "shot" => {
+        "shot" | "winshot" => {
             let p = strip_quotes(rest);
             if p.is_empty() {
                 Err("shot requires an output PNG path".into())
             } else {
-                Ok(PipeCommand::Shot(PathBuf::from(p)))
+                Ok(PipeCommand::Shot { path: PathBuf::from(p), window: verb == "winshot" })
             }
         }
         "uishot" => {

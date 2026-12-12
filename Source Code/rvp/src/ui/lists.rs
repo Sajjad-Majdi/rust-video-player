@@ -1,7 +1,7 @@
-//! Playlist popup (drag to reorder), the online subtitle pages, the suggestion card and the subtitle drop zones.
+//! Playlist panel (drag to reorder), the online subtitle pages, the suggestion card and the subtitle drop zones.
 
 use super::anim::{ease, Clock, Ease};
-use super::draw::tw;
+use super::draw::{sheet_rect, tw};
 use super::gfx::{ic, P, W_REG, W_SEMI};
 use super::panels::{row, RowKind, RowSpec};
 use super::theme::{C, WHITE};
@@ -9,18 +9,60 @@ use super::*;
 use crate::ui_api::{SearchState, SyncState};
 
 const TRACK_H: f32 = 40.0;
-/// Fixed part of the playlist popup above the rows.
-pub const LIST_HEAD: f32 = 140.0;
-pub const DRAWER_W: f32 = 344.0;
-/// The film keeps at least this width next to the drawer; in a narrower window the drawer lies over it.
-const FILM_MIN: f32 = 480.0;
-
-fn drawer_w(full: f32) -> f32 {
-    DRAWER_W.min(full * 0.86).round()
-}
+/// Fixed part of the playlist panel above the rows.
+pub const LIST_HEAD: f32 = 152.0;
 const PAD: f32 = 6.0;
 /// How long the suggestion card stays.
 pub const SUGGEST_S: f64 = 12.0;
+
+pub const HIT_H: f32 = 46.0;
+pub const FIT_H: f32 = 104.0;
+/// Keys of the three states of a download button.
+const G_HIT_ANIM: u8 = 200;
+/// Results of a language that are seen without scrolling.
+pub const HITS_SEEN: usize = 3;
+
+/// With more results a bit of the next one shows, so the list is seen to go on.
+pub fn hits_height(n: usize) -> f32 {
+    HIT_H * n.min(HITS_SEEN) as f32 + if n > HITS_SEEN { 16.0 } else { 0.0 }
+}
+
+/// The results of one language: own scroll, and rows that glide when better ones arrive.
+pub struct HitList {
+    pub view: R,
+    max: f32,
+    scroll: f32,
+    tw: Tween,
+    /// Result -> (place, how far it has faded in).
+    rows: HashMap<String, (Tween, Tween)>,
+}
+
+impl HitList {
+    fn new() -> Self {
+        Self { view: R::default(), max: 0.0, scroll: 0.0, tw: Tween::new(0.0), rows: HashMap::new() }
+    }
+
+    fn by(&mut self, d: f32, now: f64) -> bool {
+        let to = (self.scroll + d).clamp(0.0, self.max);
+        if (to - self.scroll).abs() < 0.5 {
+            return false;
+        }
+        self.scroll = to;
+        self.tw.out(to, now, 0.18);
+        true
+    }
+
+    /// True when the wheel moved this list.
+    pub fn wheel(&mut self, x: f32, y: f32, d: f32, now: f64) -> bool {
+        self.view.contains(x, y) && self.by(d, now)
+    }
+
+    /// The highlight is on `r` and goes on over the edge of the list.
+    pub fn step(&mut self, r: R, down: bool, now: f64) -> bool {
+        let edge = if down { r.b() > self.view.b() - HIT_H * 0.6 } else { r.y < self.view.y + HIT_H * 0.6 };
+        self.view.contains(r.cx(), r.cy()) && edge && self.by(if down { HIT_H } else { -HIT_H }, now)
+    }
+}
 
 pub const LANGS: [&str; 16] = ["fa", "en", "ar", "tr", "ku", "ur", "fr", "de", "es", "it", "pt", "ru", "hi", "ja", "ko", "zh"];
 
@@ -68,6 +110,21 @@ pub fn glyph_list(p: &mut P, cx: f32, cy: f32, col: C) {
     p.fill_poly(&[(cx + 2.2, cy + 2.2), (cx + 2.2, cy + 8.6), (cx + 8.0, cy + 5.4)], col);
 }
 
+/// Evening sky, sun and two hills, filling the given box.
+fn film_scene(p: &mut P, cx: f32, cy: f32, w: f32, h: f32) {
+    // Drawn 100 x 41.8 and then pulled to the box, so the sun is round only when the film keeps its shape.
+    let (bw, bh) = (100.0, 100.0 / 2.39);
+    p.push(super::gfx::Xf::scale_at(w / bw, h / bh, cx, cy));
+    let (x, y) = (cx - bw * 0.5, cy - bh * 0.5);
+    p.clip(x, y, bw, bh);
+    p.vgrad(x, y, bw, bh, C::hex(0x4A6FD0), C::hex(0xF2A46B));
+    p.fill_circle(cx, cy - 3.0, 8.5, C::hex(0xFFE7B0));
+    p.fill_circle(x + 20.0, y + bh + 22.0, 36.0, C::hex(0x2E3A63));
+    p.fill_circle(x + 84.0, y + bh + 30.0, 42.0, C::hex(0x232C4D));
+    p.unclip();
+    p.pop();
+}
+
 fn spinner(p: &mut P, c: &Clock, cx: f32, cy: f32, r: f32) {
     c.keep();
     let a0 = ((c.now % 0.9) / 0.9 * 360.0) as f32;
@@ -102,46 +159,27 @@ pub fn langs_text(l: &[String]) -> String {
 }
 
 impl S {
-    // ------------------------------------------------------------ playlist popup
+    // ------------------------------------------------------------ playlist panel
 
-    /// Width of the drawer in this frame, before anything is drawn.
-    pub(super) fn layout_drawer(&mut self, c: &Clock) {
-        let o = self.drawer.as_ref().map(|d| d.open.get(c)).unwrap_or(0.0);
-        let dw = drawer_w(self.full_w);
-        let push = if self.full_w - dw >= FILM_MIN { 1.0 } else { 0.0 };
-        if self.drawer.is_none() {
-            self.dr_push.snap(push);
-        }
-        self.dr_push.out(push, c.now, 0.2);
-        // Whole pixels, so the film and the drawer meet exactly.
-        let k = self.dpi / 96.0;
-        self.inset = (o * dw * self.dr_push.get(c) * k).round() / k;
-        self.w = self.full_w - self.inset;
-    }
-
-    /// The drawer is the right wall of the window: top to bottom, no gap, with the window buttons in its first line.
-    /// Returns how far it is open.
-    pub(super) fn draw_drawer(&mut self, p: &mut P, st: &PlayerState, data: &UiData, c: &Clock) -> f32 {
-        let Some(mut d) = self.drawer.take() else { return 0.0 };
-        if d.closing && d.open.get(c) <= 0.003 {
+    /// Same place, size and motion as the settings sheet.
+    pub(super) fn draw_drawer(&mut self, p: &mut P, st: &PlayerState, data: &UiData, c: &Clock) {
+        let Some(mut d) = self.drawer.take() else { return };
+        if d.closing && d.open.get(c) <= 0.005 {
             self.pl_drag = None;
-            return 0.0;
+            return;
         }
-        self.draw_list(p, &mut d, st, data, c, true);
-        let o = d.open.get(c);
+        self.draw_list(p, &mut d, st, data, c);
         self.drawer = Some(d);
-        o
     }
 
-    fn draw_list(&mut self, p: &mut P, pop: &mut Popup, st: &PlayerState, data: &UiData, c: &Clock, live: bool) {
+    fn draw_list(&mut self, p: &mut P, pop: &mut Popup, st: &PlayerState, data: &UiData, c: &Clock) {
         let pal = p.pal;
         let now = c.now;
         let o = pop.open.get(c);
         let n = data.playlist.len();
         let first = pop.height_tw.target() < 1.0;
         pop.height_tw.snap(p.h.max(1.0));
-        let (pw, ph) = (drawer_w(self.full_w), p.h);
-        let (px, py) = (self.full_w - o * pw, 0.0);
+        let (px, py, pw, ph) = sheet_rect(p.w, p.h);
         pop.rect = R::new(px, py, pw, ph);
         let view = R::new(px, py + LIST_HEAD, pw, ph - LIST_HEAD - PAD);
         let max_scroll = (n as f32 * TRACK_H - view.h).max(0.0);
@@ -203,43 +241,30 @@ impl S {
             }
         }
 
-        // Solid wall with a soft edge on the film.
-        let wall = pal.glass.with_a(1.0);
-        p.fill_rect(px, py, pw, ph, wall);
-        p.vgrad(px, py, pw, 160.0, wall.mix(WHITE, 0.05 + 0.2 * (1.0 - pal.dark)), wall);
-        let sh = p.shadow_color();
-        for i in 0..8 {
-            p.fill_rect(px - 2.0 - i as f32 * 2.0, py, 2.0, ph, sh.with_a(0.2 * o * (1.0 - i as f32 / 8.0).powi(2)));
-        }
-        p.fill_rect(px, py, 1.0, ph, pal.hair.a(1.4));
-        let live = live && !pop.closing;
+        p.push_alpha(o);
+        p.push_move(24.0 * (1.0 - o), 0.0);
+        p.glass_panel(px, py, pw, ph, 18.0, 1.6);
+        let live = !pop.closing && o > 0.5;
         if live {
             self.hit(pop.rect, Id::DrawerBg, false);
         }
-        let mut rows: Vec<(Id, R)> = Vec::with_capacity(n + 2);
+        let mut rows: Vec<(Id, R)> = Vec::with_capacity(n + 4);
 
         // Header: count, order button, auto play switch.
         let head = match st.playlist_index {
             Some(i) if n > 1 => format!("{} of {}", i + 1, n),
             _ => format!("{} video{}", n, if n == 1 { "" } else { "s" }),
         };
-        // First line, shared with the window buttons: put away, title.
-        let xr = R::new(px + 8.0, 4.0, 28.0, 28.0);
-        let (hv, pr) = self.hp(Id::DrawerClose, c);
-        p.push_scale(1.0 - 0.08 * pr, xr.cx(), xr.cy());
-        p.fill_rr(xr.x, xr.y, xr.w, xr.h, 9.0, pal.t1.with_a(0.09 * hv));
-        p.icon(ic::CHEV_RIGHT, xr.cx() + 1.5 * hv, xr.cy(), 11.0, pal.t2.mix(pal.t1, hv));
-        p.pop();
+        p.text_v("Playlist", px + 18.0, py + 30.0, 15.0, W_SEMI, pal.t1, pw - 80.0);
+        let xr = R::new(px + pw - 16.0 - 32.0, py + 14.0, 32.0, 32.0);
+        self.close_x(p, c, Id::DrawerClose, xr);
         rows.push((Id::DrawerClose, xr));
-        // The update button takes the place of the title while an update waits.
-        let title_a = 1.0 - self.sel.get(&Id::UpdAnim(4)).map(|t| t.at(c.now).clamp(0.0, 1.0)).unwrap_or(0.0);
-        p.text_v("Playlist", px + 42.0, 18.0, 14.0, W_SEMI, pal.t1.with_a(title_a), 66.0);
         let mut sort_w = 0.0;
         if n > 1 {
             let label = "Sort by name";
             let w = p.measure(label, 12.5, W_SEMI) + 20.0;
             sort_w = w + 8.0;
-            let r = R::new(px + pw - 10.0 - w, py + 95.0, w, 30.0);
+            let r = R::new(px + pw - 12.0 - w, py + 105.0, w, 30.0);
             let (hv, pr) = self.hp(Id::ListSort, c);
             p.push_scale(1.0 - 0.05 * pr, r.cx(), r.cy());
             p.fill_rr(r.x, r.y, r.w, r.h, 9.0, pal.t1.with_a(0.05 + 0.06 * hv));
@@ -248,7 +273,7 @@ impl S {
             rows.push((Id::ListSort, r));
         }
         // Folder of the list; a click opens the file explorer there.
-        let fr = R::new(px + 10.0, py + 46.0, pw - 20.0, 40.0);
+        let fr = R::new(px + 12.0, py + 56.0, pw - 24.0, 40.0);
         let (hv, pr) = self.hp(Id::ListFolder, c);
         p.push_scale(1.0 - 0.02 * pr, fr.cx(), fr.cy());
         p.fill_rr(fr.x, fr.y, fr.w, fr.h, 10.0, pal.t1.with_a(0.05 + 0.05 * hv));
@@ -265,7 +290,7 @@ impl S {
         p.icon(ic::CHEV_RIGHT, fr.r() - 13.0 + 2.0 * hv, fr.cy(), 10.0, pal.t2.mix(pal.accent, hv));
         p.pop();
         rows.push((Id::ListFolder, fr));
-        let ar = R::new(px + 10.0, py + 90.0, pw - 20.0 - sort_w, 40.0);
+        let ar = R::new(px + 12.0, py + 100.0, pw - 24.0 - sort_w, 40.0);
         self.switch_row(p, c, Id::ListAuto, ar, "Auto play next", data.settings.auto_next, false);
         rows.push((Id::ListAuto, ar));
         p.fill_rect(px + 12.0, py + LIST_HEAD - 3.0, pw - 24.0, 1.0, pal.hair);
@@ -305,7 +330,7 @@ impl S {
             self.draw_track(p, c, st, i, place, title, R::new(r.x, yy, r.w, r.h), lifted && held, hl);
         }
         if max_scroll > 0.5 {
-            let g = wall;
+            let g = pal.glass.with_a(1.0);
             if scroll > 0.5 {
                 p.vgrad(view.x, view.y, view.w, 14.0, g, g.with_a(0.0));
             }
@@ -317,9 +342,11 @@ impl S {
             let ty = view.y + scroll / max_scroll * (view.h - th);
             let t = tw(&mut self.sel, Id::DrawerBg, 0.0);
             t.out(if self.hover.is_drawer() || held { 1.0 } else { 0.0 }, now, 0.25);
-            p.fill_rr(px + pw - 5.0, ty, 3.0, th, 1.5, pal.t1.with_a(0.22 * t.get(c)));
+            p.fill_rr(px + pw - 6.0, ty, 3.0, th, 1.5, pal.t1.with_a(0.22 * t.get(c)));
         }
         p.unclip();
+        p.pop();
+        p.pop_alpha();
 
         if live {
             for (id, r) in &rows {
@@ -458,47 +485,53 @@ impl S {
         v.push(row(Id::SubLangs, "Languages", langs_text(&data.settings.preferred_sub_langs), false, RowKind::Nav));
         v.push(row(Id::None, "", "", false, RowKind::Sep));
         let status = |t: &str, spin: bool| row(Id::None, t, "", false, RowKind::Status(spin));
-        if on.unavailable {
-            v.push(status("Online search is not set up on this PC yet.", false));
+        let mine = on.for_serial == data.open_serial;
+        if let (SearchState::Failed(m), true, true) = (&on.search, mine, on.hits.is_empty()) {
+            v.push(status(m, false));
+            v.push(row(Id::SubRetry, "Try again", "", false, RowKind::Action(ic::REPLAY)));
             return v;
         }
-        let mine = on.for_serial == data.open_serial;
-        match &on.search {
-            SearchState::Failed(m) if mine => {
-                v.push(status(m, false));
-                v.push(row(Id::SubRetry, "Try again", "", false, RowKind::Action(ic::REPLAY)));
+        if !mine || on.search == SearchState::Idle {
+            v.push(status("Searching\u{2026}", true));
+            return v;
+        }
+        // The languages of the search, in the order of the settings; each one shows its results as soon as they come.
+        let mut langs: Vec<&String> = data.settings.preferred_sub_langs.iter().collect();
+        for h in &on.hits {
+            if !langs.contains(&&h.lang) {
+                langs.push(&h.lang);
             }
-            SearchState::Done if mine => {
-                if on.hits.is_empty() {
-                    v.push(status("No subtitles found for this video.", false));
-                }
-                let mut langs: Vec<&String> = Vec::new();
-                for h in &on.hits {
-                    if !langs.contains(&&h.lang) {
-                        langs.push(&h.lang);
+        }
+        for l in langs {
+            let more = on.pending.contains(l);
+            let items: Vec<(String, RowSpec)> = on
+                .hits
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| h.lang == *l)
+                .map(|(i, h)| {
+                    let fit = ["Same release", "Same quality", "Other release"][h.match_kind.min(2) as usize];
+                    let mut d = vec![fit.to_string(), h.provider.clone()];
+                    if let Some(n) = h.downloads {
+                        d.push(format!("{} downloads", thousands(n)));
                     }
-                }
-                langs.sort_by_key(|l| data.settings.preferred_sub_langs.iter().position(|x| x == *l).unwrap_or(99));
-                for l in langs {
-                    v.push(row(Id::None, lang_name(l).unwrap_or(l), "", false, RowKind::Header));
-                    for (i, h) in on.hits.iter().enumerate().filter(|(_, h)| h.lang == *l) {
-                        let fit = ["Same release", "Same quality", "Other release"][h.match_kind.min(2) as usize];
-                        let mut d = vec![fit.to_string(), h.provider.clone()];
-                        if let Some(n) = h.downloads {
-                            d.push(format!("{} downloads", thousands(n)));
-                        }
-                        if h.hearing_impaired {
-                            d.push("with sounds".into());
-                        }
-                        let state = if on.downloading == Some(i) { 1 } else { on.loaded.contains(&i) as u8 * 2 };
-                        v.push(row(Id::Row(G_HIT, i as u16), &h.release, d.join("  \u{00B7}  "), false, RowKind::Hit { kind: h.match_kind, state }));
+                    if h.hearing_impaired {
+                        d.push("with sounds".into());
                     }
-                }
-                for n in &on.notes {
-                    v.push(status(n, false));
-                }
+                    let state = if on.downloading == Some(i) { 1 } else { on.loaded.contains(&i) as u8 * 2 };
+                    let spec = row(Id::Row(G_HIT, i as u16), &h.release, d.join("  \u{00B7}  "), false, RowKind::Hit { kind: h.match_kind, state });
+                    (h.key.clone(), spec)
+                })
+                .collect();
+            v.push(row(Id::None, lang_name(l).unwrap_or(l), "", false, RowKind::LangHead(items.len(), more)));
+            if items.is_empty() {
+                v.push(status(if more { "Searching\u{2026}" } else { "Nothing found" }, false));
+            } else {
+                v.push(row(Id::None, "", "", false, RowKind::Hits(l.clone(), items)));
             }
-            _ => v.push(status("Searching\u{2026}", true)),
+        }
+        for n in &on.notes {
+            v.push(status(n, false));
         }
         v
     }
@@ -518,6 +551,69 @@ impl S {
         let now = c.now;
         let cy = rr.cy();
         let whole = R::new(rr.x, rr.y + 1.0, rr.w, rr.h - 2.0);
+        match &r.kind {
+            RowKind::Hits(lang, items) => {
+                self.draw_hits(p, c, lang, items, rr, live, rows_out);
+                return true;
+            }
+            RowKind::LangHead(n, more) => {
+                let w = p.text_v(&r.label, rr.x + 10.0, cy + 2.0, 12.5, W_SEMI, pal.t2, 200.0);
+                if *n > 0 {
+                    p.text_v(&n.to_string(), rr.x + 10.0 + w + 8.0, cy + 2.5, 12.0, W_REG, pal.t3, 60.0);
+                }
+                let t = tw(&mut self.sel, Id::Text(r.label.len() as u8, r.label.bytes().fold(0, u8::wrapping_add)), 0.0);
+                t.out(if *more { 1.0 } else { 0.0 }, now, 0.2);
+                let k = t.get(c);
+                if k > 0.01 {
+                    p.push_alpha(k);
+                    spinner(p, c, rr.r() - 18.0, cy + 2.0, 6.0);
+                    p.pop_alpha();
+                }
+                return true;
+            }
+            RowKind::Fits(first, cur) => {
+                for i in *first..*first + 2 {
+                    let tw_ = rr.w * 0.5;
+                    let t = R::new(rr.x + (i - first) as f32 * tw_, rr.y, tw_, rr.h);
+                    self.draw_fit(p, c, i, i == *cur, t);
+                    if live {
+                        rows_out.push((Id::Row(G_FIT, i as u16), t.inset(3.0)));
+                    }
+                }
+                return true;
+            }
+            RowKind::Get => {
+                // The main way gets the wide button with its name, a file of this PC a small one beside it.
+                let small = R::new(rr.r() - 8.0 - 44.0, cy - 18.0, 44.0, 36.0);
+                let wide = R::new(rr.x + 8.0, cy - 18.0, small.x - 8.0 - rr.x - 8.0, 36.0);
+                let (hv, pr) = self.hp(Id::SubFind, c);
+                p.push_scale(1.0 - 0.03 * pr, wide.cx(), cy);
+                p.fill_rr(wide.x, wide.y, wide.w, wide.h, 11.0, pal.accent.with_a(0.14 + 0.10 * hv));
+                let tw_ = p.measure(&r.label, 13.5, W_SEMI);
+                let x0 = wide.cx() - (tw_ + 26.0) * 0.5;
+                p.push(super::gfx::Xf::rot_at(18.0 * hv * p.mot, x0 + 8.0, cy));
+                p.icon(ic::GLOBE, x0 + 8.0, cy, 16.0, pal.accent);
+                p.pop();
+                p.text_v(&r.label, x0 + 26.0, cy, 13.5, W_SEMI, pal.accent, tw_ + 4.0);
+                p.pop();
+                self.file_button(p, c, Id::SubFile, small);
+                if live {
+                    rows_out.push((Id::SubFind, wide));
+                    rows_out.push((Id::SubFile, small));
+                }
+                return true;
+            }
+            RowKind::AudioHead => {
+                p.text_v(&r.label, rr.x + 10.0, cy, 13.5, W_SEMI, pal.t1, 120.0);
+                let b = R::new(rr.r() - 6.0 - 38.0, cy - 15.0, 38.0, 30.0);
+                self.file_button(p, c, Id::AudioFile, b);
+                if live {
+                    rows_out.push((Id::AudioFile, b));
+                }
+                return true;
+            }
+            _ => {}
+        }
         match r.kind {
             RowKind::Slot => {
                 p.text_v(&r.label, rr.x + 10.0, cy, 13.5, W_SEMI, pal.t1, 90.0);
@@ -599,41 +695,141 @@ impl S {
                     _ => pal.t3.a(0.5),
                 };
                 p.fill_circle(rr.x + 14.0, cy - 8.0, 3.2, dot);
-                let tw_ = rr.w - 24.0 - 86.0;
+                let tw_ = rr.w - 24.0 - 50.0;
                 p.text_v(&r.label, rr.x + 26.0, cy - 8.0, 12.5, W_SEMI, pal.t1, tw_);
                 p.text_v(&r.detail, rr.x + 26.0, cy + 10.0, 11.5, W_REG, pal.t3, tw_);
-                let btns = [(G_HITB, SubSlot::Bottom, 78.0), (G_HITT, SubSlot::Top, 40.0)]
-                    .map(|(g, slot, dx)| (Id::Row(g, i), slot, R::new(rr.r() - dx, cy - 16.0, 34.0, 32.0)));
-                if state == 1 {
-                    spinner(p, c, rr.r() - 41.0, cy, 8.0);
-                } else {
-                    for (id, slot, br) in btns {
-                        let (hv, pr) = self.hp(id, c);
-                        p.push_scale(1.0 - 0.1 * pr, br.cx(), cy);
-                        p.fill_rr(br.x, br.y, br.w, br.h, 10.0, pal.t1.with_a(0.05).lerp(pal.accent.with_a(0.20), hv));
-                        glyph_slot(p, br.cx(), cy, slot, pal.t2.mix(pal.accent, hv));
-                        p.pop();
+                // Arrow, ring while it comes, tick when it is here: each one gives way to the next.
+                let (bx, hv) = (rr.r() - 25.0, self.hp(r.id, c).0);
+                p.push_scale(1.0 + 0.06 * hv - 0.1 * pr, bx, cy);
+                p.fill_circle(bx, cy, 16.0, pal.t1.with_a(0.06).lerp(pal.accent.with_a(0.20), hv));
+                for (n, key) in [Id::Row(G_HIT_ANIM, i), Id::Row(G_HIT_ANIM + 1, i), Id::Row(G_HIT_ANIM + 2, i)].into_iter().enumerate() {
+                    let on = state as usize == n;
+                    let t = tw(&mut self.sel, key, if on { 1.0 } else { 0.0 });
+                    t.to(if on { 1.0 } else { 0.0 }, now, 0.28, if on { Ease::Spring } else { Ease::Out });
+                    let k = t.get(c);
+                    if k < 0.01 {
+                        continue;
                     }
-                }
-                let t = tw(&mut self.sel, r.id, 0.0);
-                t.to(if state == 2 { 1.0 } else { 0.0 }, now, 0.3, Ease::Spring);
-                let k = t.get(c);
-                if k > 0.01 {
-                    p.push_scale(k, rr.x + 14.0, cy + 10.0);
-                    p.icon(ic::CHECK, rr.x + 14.0, cy + 10.0, 10.0, pal.accent);
+                    p.push_alpha(k.min(1.0));
+                    p.push_scale(0.5 + 0.5 * k, bx, cy);
+                    match n {
+                        0 => p.icon(ic::DOWNLOAD, bx, cy + 1.5 * hv, 15.0, pal.t2.mix(pal.accent, hv)),
+                        1 => {
+                            spinner(p, c, bx, cy, 15.0);
+                            p.icon(ic::DOWNLOAD, bx, cy, 13.0, pal.accent);
+                        }
+                        _ => p.icon(ic::DONE, bx, cy, 16.0, pal.accent),
+                    }
                     p.pop();
+                    p.pop_alpha();
                 }
+                p.pop();
                 p.pop();
                 if live {
                     rows_out.push((r.id, whole));
-                    if state != 1 {
-                        rows_out.extend(btns.map(|b| (b.0, b.2)));
-                    }
                 }
             }
             _ => return false,
         }
         true
+    }
+
+    /// A small screen with a wide film on it, shown the way number `i` does it. What is cut off stays faintly visible
+    /// outside the screen, and the round sun tells whether the picture is pulled.
+    fn draw_fit(&mut self, p: &mut P, c: &Clock, i: u8, on: bool, t: R) {
+        let pal = p.pal;
+        let id = Id::Row(G_FIT, i as u16);
+        let (hv, pr) = self.hp(id, c);
+        let k = tw(&mut self.sel, id, if on { 1.0 } else { 0.0 });
+        k.to(if on { 1.0 } else { 0.0 }, c.now, 0.28, Ease::Out);
+        let k = k.get(c);
+        let (sw, sh) = (96.0, 54.0);
+        let (cx, cy) = (t.cx(), t.y + 14.0 + sh * 0.5);
+        // The film is 2.39 : 1.
+        let fit = (sw, sw / 2.39);
+        let (fw, fh) = match i {
+            0 => fit,
+            1 => (sh * 2.39, sh),
+            2 => (sw, sh),
+            _ => (fit.0 * 0.55, fit.1 * 0.55),
+        };
+        p.push_scale(1.0 + 0.03 * hv - 0.04 * pr, cx, cy);
+        if fw > sw + 1.0 {
+            p.push_alpha(0.22);
+            film_scene(p, cx, cy, fw, fh);
+            p.pop_alpha();
+        }
+        p.fill_rr(cx - sw * 0.5, cy - sh * 0.5, sw, sh, 6.0, C::hex(0x0B0D12));
+        if p.push_rr_mask(cx - sw * 0.5, cy - sh * 0.5, sw, sh, 6.0) {
+            film_scene(p, cx, cy, fw, fh);
+            p.pop_layer();
+        }
+        p.stroke_rr(cx - sw * 0.5 - 0.5, cy - sh * 0.5 - 0.5, sw + 1.0, sh + 1.0, 6.5, pal.t1.with_a(0.30), 1.0);
+        if k > 0.01 {
+            let g = 1.0 + 2.5 * k;
+            p.stroke_rr(cx - sw * 0.5 - g, cy - sh * 0.5 - g, sw + 2.0 * g, sh + 2.0 * g, 6.0 + g, pal.accent.with_a(k), 2.0);
+        }
+        p.pop();
+        p.text_c(super::panels::FIT_NAMES[i as usize & 3], cx, t.b() - 18.0, 13.0, W_SEMI, pal.t1.mix(pal.accent, k), t.w - 8.0);
+    }
+
+    /// Folder button: something from this PC.
+    fn file_button(&mut self, p: &mut P, c: &Clock, id: Id, r: R) {
+        let pal = p.pal;
+        let (hv, pr) = self.hp(id, c);
+        p.push_scale(1.0 - 0.08 * pr, r.cx(), r.cy());
+        p.fill_rr(r.x, r.y, r.w, r.h, 11.0_f32.min(r.h * 0.33), pal.t1.with_a(0.06 + 0.06 * hv));
+        p.icon(ic::FOLDER, r.cx(), r.cy() - 1.0 * hv, 15.0, pal.t2.mix(pal.t1, hv));
+        p.pop();
+    }
+
+    /// Results of one language: three rows high, with its own scroll.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_hits(&mut self, p: &mut P, c: &Clock, lang: &str, items: &[(String, RowSpec)], rr: R, live: bool, rows_out: &mut Vec<(Id, R)>) {
+        let pal = p.pal;
+        let now = c.now;
+        let mut l = self.hit_lists.remove(lang).unwrap_or_else(HitList::new);
+        let full = items.len() as f32 * HIT_H;
+        l.view = rr;
+        l.max = (full - rr.h).max(0.0);
+        if l.scroll > l.max {
+            l.scroll = l.max;
+            l.tw.snap(l.max);
+        }
+        l.rows.retain(|k, _| items.iter().any(|i| i.0 == *k));
+        let scroll = l.tw.get(c).clamp(0.0, l.max);
+        p.clip(rr.x, rr.y, rr.w, rr.h);
+        for (i, (key, spec)) in items.iter().enumerate() {
+            let place = i as f32 * HIT_H;
+            let fresh = !l.rows.contains_key(key);
+            let (y, a) = l.rows.entry(key.clone()).or_insert_with(|| (Tween::new(place), Tween::new(0.0)));
+            if fresh {
+                a.out(1.0, now + 0.03 * i.min(6) as f64, 0.25);
+            }
+            y.out(place, now, 0.28);
+            let (yy, a) = (y.get(c), a.get(c));
+            let r = R::new(rr.x, rr.y + yy - scroll + 8.0 * (1.0 - a), rr.w, HIT_H);
+            if r.b() < rr.y || r.y > rr.b() {
+                continue;
+            }
+            let mut rows = Vec::new();
+            // A row that is cut by the edge fades out with the part that is gone.
+            let seen = ((r.b().min(rr.b()) - r.y.max(rr.y)) / HIT_H).clamp(0.0, 1.0);
+            p.push_alpha(a * seen);
+            self.draw_special(p, c, spec, r, live, &mut rows);
+            p.pop_alpha();
+            rows_out.extend(rows.into_iter().filter_map(|(id, r)| {
+                let (top, bot) = (r.y.max(rr.y), r.b().min(rr.b()));
+                (bot - top > 6.0).then(|| (id, R::new(r.x, top, r.w, bot - top)))
+            }));
+        }
+        if l.max > 0.5 {
+            let th = (rr.h * rr.h / full).max(22.0);
+            let over = rr.contains(self.mx, self.my);
+            p.fill_rr(rr.r() - 3.0, rr.y + scroll / l.max * (rr.h - th), 3.0, th, 1.5, pal.t1.with_a(if over { 0.30 } else { 0.18 }));
+        }
+        p.unclip();
+        self.hit_lists.insert(lang.to_string(), l);
     }
 
     /// Clicks on the rows of this file. True when the id was handled here.
@@ -663,9 +859,17 @@ impl S {
             Id::SubFind => {
                 self.popup_page(1, 1.0, now);
                 let fresh = data.online.for_serial == data.open_serial && matches!(data.online.search, SearchState::Searching | SearchState::Done);
-                if !fresh && !data.online.unavailable {
+                if !fresh {
                     out.push(Command::SubsSearch);
                 }
+            }
+            Id::SubFile => {
+                self.close_popup(now);
+                out.push(Command::AddSubDialogIn { slot: self.sub_slot });
+            }
+            Id::AudioFile => {
+                self.close_popup(now);
+                out.push(Command::AddAudioDialog);
             }
             Id::SubRetry => out.push(Command::SubsSearch),
             Id::SubLangs => self.popup_page(2, 1.0, now),
@@ -674,13 +878,8 @@ impl S {
                     out.push(Command::SubsToggleLang { lang: l.to_string() });
                 }
             }
-            Id::Row(g, i) if matches!(g, G_HIT | G_HITB | G_HITT) => {
+            Id::Row(G_HIT, i) => {
                 if data.online.downloading.is_none() {
-                    self.sub_slot = match g {
-                        G_HITB => SubSlot::Bottom,
-                        G_HITT => SubSlot::Top,
-                        _ => self.sub_slot,
-                    };
                     out.push(Command::SubsDownload { index: i as usize, slot: self.sub_slot });
                 }
             }

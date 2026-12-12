@@ -1,4 +1,5 @@
-//! API key lookup for online subtitle providers (env -> data_dir JSON -> compiled-in).
+//! SubSource key lookup (env -> data_dir JSON -> compiled-in). Without a key that source stays out of sight.
+//! The other sources need no key here: our own service holds it.
 //! Keys are never printed or logged.
 
 use std::env;
@@ -9,30 +10,25 @@ use std::path::Path;
 use serde::Deserialize;
 
 const BUILTIN_SUBSOURCE_KEY: &str = "";
-const BUILTIN_SUBDL_KEY: &str = "";
 
 pub const ENV_SUBSOURCE_KEY: &str = "RVP_SUBSOURCE_KEY";
-pub const ENV_SUBDL_KEY: &str = "RVP_SUBDL_KEY";
 pub const KEYS_FILE_NAME: &str = "subtitle-keys.json";
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct KeysFile {
     subsource: String,
-    subdl: String,
 }
 
 #[derive(Clone, Default)]
 pub struct ProviderKeys {
     pub subsource: Option<String>,
-    pub subdl: Option<String>,
 }
 
 impl fmt::Debug for ProviderKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProviderKeys")
             .field("subsource", &self.subsource.as_ref().map(|_| "<set>"))
-            .field("subdl", &self.subdl.as_ref().map(|_| "<set>"))
             .finish()
     }
 }
@@ -56,17 +52,7 @@ impl ProviderKeys {
             Some(file.subsource),
             Some(BUILTIN_SUBSOURCE_KEY.to_string()),
         ]);
-        let subdl = first_non_empty([
-            get_env(ENV_SUBDL_KEY),
-            Some(file.subdl),
-            Some(BUILTIN_SUBDL_KEY.to_string()),
-        ]);
-
-        Self { subsource, subdl }
-    }
-
-    pub fn any(&self) -> bool {
-        self.subsource.is_some() || self.subdl.is_some()
+        Self { subsource }
     }
 }
 
@@ -99,29 +85,27 @@ mod tests {
     fn resolves_env_then_file_then_empty() {
         let dir = temp_dir("order");
         let empty = ProviderKeys::load_with_env(&dir, |_| None);
-        assert!(!empty.any());
+        assert!(empty.subsource.is_none());
 
         fs::write(
             dir.join(KEYS_FILE_NAME),
-            r#"{"subsource":"file_ss","subdl":"file_sd"}"#,
+            r#"{"subsource":"file_ss","other":"x"}"#,
         )
         .unwrap();
         let from_file = ProviderKeys::load_with_env(&dir, |_| None);
         assert_eq!(from_file.subsource.as_deref(), Some("file_ss"));
-        assert_eq!(from_file.subdl.as_deref(), Some("file_sd"));
-        assert!(from_file.any());
 
         let from_env = ProviderKeys::load_with_env(&dir, |k| match k {
             ENV_SUBSOURCE_KEY => Some("  env_ss  ".into()),
-            ENV_SUBDL_KEY => Some("   ".into()),
             _ => None,
         });
         assert_eq!(from_env.subsource.as_deref(), Some("env_ss"));
-        assert_eq!(from_env.subdl.as_deref(), Some("file_sd"));
+        let blank = ProviderKeys::load_with_env(&dir, |_| Some("   ".into()));
+        assert_eq!(blank.subsource.as_deref(), Some("file_ss"));
 
         // Debug must never leak actual key material.
         let dbg = format!("{from_env:?}");
-        assert!(!dbg.contains("env_ss") && !dbg.contains("file_sd"));
+        assert!(!dbg.contains("env_ss"));
 
         let _ = fs::remove_dir_all(&dir);
     }

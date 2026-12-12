@@ -1,4 +1,6 @@
-//! SubSource and SubDL online subtitle providers: search, ranking, balancing, download and zip selection.
+//! Online subtitles: search, ranking, balancing, download and zip selection.
+//! SubDL and subf2m are asked through our own small web service (`Source Code/worker`), which holds the SubDL key.
+//! SubSource is asked directly and only when its key is present.
 
 use std::collections::HashSet;
 use std::env;
@@ -6,6 +8,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
@@ -22,8 +25,16 @@ use crate::ui_api::HitView;
 pub const SUBS_BASE_ENV: &str = "RVP_SUBS_BASE";
 
 const SUBSOURCE_HOST: &str = "https://api.subsource.net";
-const SUBDL_API_HOST: &str = "https://api.subdl.com";
+const SERVICE_HOST: &str = "https://rvp-subs.ource--ode.workers.dev";
 const SUBDL_DL_HOST: &str = "https://dl.subdl.com";
+const SUBF2M_HOST: &str = "https://subf2m.co";
+/// The service takes this many languages in one question.
+const SERVICE_LANGS: usize = 4;
+/// Slow lines are common where this is used. A line that stands still ends much earlier, and both can be left at any time.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(45);
+/// The service can be quiet this long while it waits for the sources.
+const SERVICE_WAIT_MS: i32 = 25_000;
+const FILE_TIMEOUT: Duration = Duration::from_secs(120);
 
 const MAX_TOTAL_HITS: usize = 60;
 const MIN_PER_LANG: usize = 15;
@@ -33,6 +44,7 @@ const MAX_RETRY_WAIT_SECS: u64 = 5;
 pub enum ProviderKind {
     SubSource,
     SubDL,
+    Subf2m,
 }
 
 impl ProviderKind {
@@ -40,6 +52,7 @@ impl ProviderKind {
         match self {
             ProviderKind::SubSource => "SubSource",
             ProviderKind::SubDL => "SubDL",
+            ProviderKind::Subf2m => "Subf2m",
         }
     }
 }
@@ -49,16 +62,64 @@ impl ProviderKind {
 pub struct HitRecord {
     pub view: HitView,
     pub provider_kind: ProviderKind,
-    /// SubSource subtitleId or SubDL relative/full download URL.
+    /// SubSource subtitleId, SubDL file numbers (`1-2`) or subf2m page (`film/language/3`).
     pub download_ref: String,
     pub match_kind: MatchKind,
     pub score: f32,
+    /// Translated by a machine: listed after everything people made in that language.
+    pub auto: bool,
+    /// The same subtitle in the other source.
+    pub alt: Option<(ProviderKind, String)>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SearchOutcome {
     pub hits: Vec<HitRecord>,
     pub notes: Vec<String>,
+    /// Languages that are still searched.
+    pub pending: Vec<String>,
+}
+
+/// Everything the sources have said so far.
+struct Found {
+    raw: Vec<RawHit>,
+    notes: Vec<String>,
+    pending: Vec<String>,
+}
+
+impl Found {
+    /// SubDL took many subtitles over from the older site and kept their number (`1541696-2315430` is 2315430 there):
+    /// such a pair is one result with two places to get it from.
+    fn add(&mut self, list: Vec<RawHit>) {
+        for hit in list {
+            let number = |h: &RawHit| match h.provider {
+                ProviderKind::SubDL => h.download_ref.split('-').nth(1).map(str::to_string),
+                ProviderKind::Subf2m => h.download_ref.rsplit('/').next().map(str::to_string),
+                ProviderKind::SubSource => None,
+            };
+            let n = number(&hit);
+            let twin = self.raw.iter_mut().find(|o| n.is_some() && o.provider != hit.provider && o.lang == hit.lang && number(o) == n);
+            match twin {
+                Some(o) => {
+                    o.hearing_impaired |= hit.hearing_impaired;
+                    o.covers |= hit.covers;
+                    hit.release_names.iter().for_each(|s| push_non_empty(&mut o.release_names, s));
+                    o.alt = Some((hit.provider, hit.download_ref));
+                }
+                None => self.raw.push(hit),
+            }
+        }
+    }
+
+    fn note(&mut self, n: String) {
+        if !self.notes.contains(&n) {
+            self.notes.push(n);
+        }
+    }
+
+    fn outcome(&self, video: &ReleaseInfo, langs: &[String]) -> SearchOutcome {
+        SearchOutcome { hits: rank_dedupe_balance(video, self.raw.clone(), langs), notes: self.notes.clone(), pending: self.pending.clone() }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -69,13 +130,18 @@ struct RawHit {
     hearing_impaired: bool,
     downloads: Option<u32>,
     download_ref: String,
+    auto: bool,
+    /// The service says it holds the wanted episode (a pack like `E01-E08`), whatever the names tell.
+    covers: bool,
+    alt: Option<(ProviderKind, String)>,
 }
 
 #[derive(Debug, Clone)]
 struct Endpoints {
     subsource: String,
-    subdl_api: String,
+    service: String,
     subdl_dl: String,
+    subf2m: String,
     allow_local_http: bool,
 }
 
@@ -88,8 +154,9 @@ impl Endpoints {
                 if !base.is_empty() {
                     return Self {
                         subsource: base.to_string(),
-                        subdl_api: base.to_string(),
+                        service: base.to_string(),
                         subdl_dl: base.to_string(),
+                        subf2m: base.to_string(),
                         allow_local_http: base.starts_with("http://"),
                     };
                 }
@@ -97,8 +164,9 @@ impl Endpoints {
         }
         Self {
             subsource: SUBSOURCE_HOST.to_string(),
-            subdl_api: SUBDL_API_HOST.to_string(),
+            service: SERVICE_HOST.to_string(),
             subdl_dl: SUBDL_DL_HOST.to_string(),
+            subf2m: SUBF2M_HOST.to_string(),
             allow_local_http: false,
         }
     }
@@ -165,68 +233,59 @@ pub fn normalize_iso_lang(raw: &str) -> String {
     }
 }
 
-/// Search all configured providers in parallel, score, dedupe and balance across chosen languages.
+/// Search all sources at once. `on_update` gets the ranked list each time something new arrives; the last state is returned.
 pub fn search_all(
     video: &ReleaseInfo,
     langs: &[String],
     keys: &ProviderKeys,
     cancel: &AtomicBool,
+    on_update: &(dyn Fn(SearchOutcome) + Sync),
 ) -> Result<SearchOutcome, String> {
     if video.title.trim().is_empty() {
         return Err("Could not tell the title of this video.".to_string());
     }
     let langs = normalize_langs(langs);
     let ep = Endpoints::from_env();
+    let found = Mutex::new(Found { raw: Vec::new(), notes: Vec::new(), pending: langs.clone() });
+    let lock = || found.lock().unwrap_or_else(|p| p.into_inner());
+    let tell = |f: &dyn Fn(&mut Found)| {
+        let out = {
+            let mut g = lock();
+            f(&mut g);
+            g.outcome(video, &langs)
+        };
+        if !cancel.load(Ordering::Relaxed) {
+            on_update(out);
+        }
+    };
 
-    let (ss_res, sd_res) = thread::scope(|s| {
-        let ss_handle = keys.subsource.as_deref().map(|key| {
-            let ep = &ep;
-            let langs = &langs;
-            s.spawn(move || search_subsource(video, langs, key, ep, cancel))
-        });
-        let sd_handle = keys.subdl.as_deref().map(|key| {
-            let ep = &ep;
-            let langs = &langs;
-            s.spawn(move || search_subdl(video, langs, key, ep, cancel))
-        });
-        let ss = ss_handle.map(|h| h.join().unwrap_or_else(|_| Err("Search failed.".into())));
-        let sd = sd_handle.map(|h| h.join().unwrap_or_else(|_| Err("Search failed.".into())));
-        (ss, sd)
+    let results: Vec<Result<(), String>> = thread::scope(|s| {
+        let (ep, langs, tell) = (&ep, &langs, &tell);
+        let mut jobs: Vec<_> = langs.chunks(SERVICE_LANGS).map(|part| s.spawn(move || search_service(video, part, ep, cancel, tell))).collect();
+        if let Some(key) = keys.subsource.as_deref() {
+            jobs.push(s.spawn(move || {
+                let list = search_subsource(video, langs, key, ep, cancel)
+                    .map_err(|m| format!("{}: {}", ProviderKind::SubSource.display_name(), m))?;
+                tell(&|f| f.add(list.clone()));
+                Ok(())
+            }));
+        }
+        jobs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("Search failed.".into()))).collect()
     });
 
     if cancel.load(Ordering::Relaxed) {
         return Err("Canceled.".to_string());
     }
-
-    let mut raw_hits = Vec::new();
-    let mut notes = Vec::new();
-    let mut any_ok = false;
-    let mut last_err: Option<String> = None;
-
-    for (kind, res) in [
-        (ProviderKind::SubSource, ss_res),
-        (ProviderKind::SubDL, sd_res),
-    ] {
-        if let Some(r) = res {
-            match r {
-                Ok(mut list) => {
-                    any_ok = true;
-                    raw_hits.append(&mut list);
-                }
-                Err(msg) => {
-                    notes.push(format!("{}: {}", kind.display_name(), msg));
-                    last_err = Some(msg);
-                }
-            }
+    let mut g = lock();
+    g.pending.clear();
+    let failed: Vec<String> = results.into_iter().filter_map(Result::err).collect();
+    if g.raw.is_empty() {
+        if let Some(m) = failed.first() {
+            return Err(m.clone());
         }
     }
-
-    if !any_ok {
-        return Err(last_err.unwrap_or_else(|| "Could not search for subtitles.".to_string()));
-    }
-
-    let hits = rank_dedupe_balance(video, raw_hits, &langs);
-    Ok(SearchOutcome { hits, notes })
+    failed.into_iter().for_each(|m| g.note(m));
+    Ok(g.outcome(video, &langs))
 }
 
 /// Download a hit archive, pick the best subtitle file inside, and save it beside the video
@@ -251,14 +310,10 @@ pub fn download_and_save(
                 ep.subsource,
                 url_encode(&hit.download_ref)
             );
-            let resp = get_with_retry(&url, &[("X-API-Key", key)], cancel, ep.allow_local_http)?;
+            let resp = get_with_retry(&url, &[("X-API-Key", key)], cancel, ep.allow_local_http, FILE_TIMEOUT)?;
             resp.body
         }
-        ProviderKind::SubDL => {
-            let url = build_subdl_download_url(&ep.subdl_dl, &hit.download_ref);
-            let resp = get_with_retry(&url, &[], cancel, ep.allow_local_http)?;
-            resp.body
-        }
+        ProviderKind::SubDL | ProviderKind::Subf2m => first_archive(&archive_urls(hit, &ep), cancel, ep.allow_local_http)?,
     };
 
     if cancel.load(Ordering::Relaxed) {
@@ -269,34 +324,59 @@ pub fn download_and_save(
     save_subtitle_file(video_path, data_dir, &hit.view.lang, &ext, &sub_bytes)
 }
 
-fn build_subdl_download_url(dl_base: &str, url_ref: &str) -> String {
-    let trimmed = url_ref.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("https://dl.subdl.com")
-        .or_else(|| trimmed.strip_prefix("http://dl.subdl.com"))
-    {
-        return format!("{dl_base}{rest}");
+/// Where a result can be had, best first. SubDL counts free downloads per PC, so this PC asks it itself; the older
+/// files need the key there, so they come from the other site, and only then through the service with the key.
+fn archive_urls(hit: &HitRecord, ep: &Endpoints) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut last = Vec::new();
+    for (kind, r) in std::iter::once((hit.provider_kind, &hit.download_ref)).chain(hit.alt.iter().map(|a| (a.0, &a.1))) {
+        match kind {
+            ProviderKind::SubDL => {
+                urls.push(format!("{}/subtitle/{r}.zip", ep.subdl_dl));
+                last.push(format!("{}/v1/file/subdl/{r}", ep.service));
+            }
+            ProviderKind::Subf2m => {
+                urls.push(format!("{}/v1/file/subf2m/{r}", ep.service));
+                last.insert(0, format!("{}/subtitles/{r}/download", ep.subf2m));
+            }
+            ProviderKind::SubSource => {}
+        }
     }
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        return trimmed.to_string();
-    }
-    if trimmed.starts_with('/') {
-        format!("{dl_base}{trimmed}")
-    } else {
-        format!("{dl_base}/{trimmed}")
-    }
+    urls.append(&mut last);
+    urls
 }
 
-/// HTTP GET with single retry on 429 (max 5 s wait) and user-friendly error messages.
+/// The first address that really gives an archive.
+fn first_archive(urls: &[String], cancel: &AtomicBool, allow_local_http: bool) -> Result<Vec<u8>, String> {
+    let mut err = String::new();
+    for url in urls {
+        match get_with_retry(url, &[], cancel, allow_local_http, FILE_TIMEOUT) {
+            Ok(r) if r.status == 200 && r.body.starts_with(b"PK") => return Ok(r.body),
+            Ok(_) => err = "The subtitle could not be downloaded.".to_string(),
+            Err(e) => err = e,
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Canceled.".to_string());
+        }
+    }
+    Err(err)
+}
+
+/// HTTP GET with a single retry on a dropped connection or 429 (max 5 s wait) and user-friendly error messages.
 fn get_with_retry(
     url: &str,
     headers: &[(&str, &str)],
     cancel: &AtomicBool,
     allow_local_http: bool,
+    total: Duration,
 ) -> Result<HttpResponse, String> {
     for attempt in 0..2 {
-        let resp = net::get(url, headers, cancel, allow_local_http)
-            .map_err(|e: NetError| e.user_message().to_string())?;
+        let resp = match net::get(url, headers, cancel, allow_local_http, total) {
+            Ok(r) => r,
+            // A line that drops now and then: one more try.
+            Err(NetError::Connection) if attempt == 0 && sleep_cancelable(Duration::from_millis(600), cancel) => continue,
+            Err(e) => return Err(e.user_message().to_string()),
+        };
         if resp.status == 429 {
             if attempt == 0 {
                 let wait_secs = resp
@@ -361,7 +441,7 @@ fn search_subsource(
         search_url.push_str(&format!("&season={season}"));
     }
     let headers = [("X-API-Key", api_key), ("Accept", "application/json")];
-    let resp = get_with_retry(&search_url, &headers, cancel, ep.allow_local_http)?;
+    let resp = get_with_retry(&search_url, &headers, cancel, ep.allow_local_http, SEARCH_TIMEOUT)?;
     if resp.status == 404 {
         return Ok(Vec::new());
     }
@@ -392,7 +472,7 @@ fn search_subsource(
         if let Some(e) = video.episode {
             sub_url.push_str(&format!("&episodeNumber={e}"));
         }
-        let sub_resp = get_with_retry(&sub_url, &headers, cancel, ep.allow_local_http)?;
+        let sub_resp = get_with_retry(&sub_url, &headers, cancel, ep.allow_local_http, SEARCH_TIMEOUT)?;
         if sub_resp.status == 404 {
             continue;
         }
@@ -507,144 +587,123 @@ fn parse_subsource_subtitles(val: &Value, requested_lang: &str, out: &mut Vec<Ra
             hearing_impaired: hi,
             downloads,
             download_ref: sub_id,
+            auto: false,
+            covers: false,
+                alt: None,
         });
     }
 }
 
 // ---------------------------------------------------------------------------
-// SubDL
+// SubDL and subf2m, through our service
 // ---------------------------------------------------------------------------
 
-fn search_subdl(
+fn service_search_url(video: &ReleaseInfo, langs: &[String], base: &str) -> String {
+    let title: String = video.title.chars().take(120).collect();
+    let mut url = format!("{base}/v2/search?t={}", url_encode(title.trim()));
+    for (k, v) in [("y", video.year), ("s", video.season), ("e", video.episode.filter(|_| video.season.is_some()))] {
+        if let Some(v) = v {
+            url.push_str(&format!("&{k}={v}"));
+        }
+    }
+    url.push_str(&format!("&l={}", langs.join(",")));
+    url
+}
+
+/// Asks the service for some languages and hands every line of its answer on as soon as it is here.
+fn search_service(
     video: &ReleaseInfo,
     langs: &[String],
-    api_key: &str,
     ep: &Endpoints,
     cancel: &AtomicBool,
-) -> Result<Vec<RawHit>, String> {
-    let kind = if video.season.is_some() { "tv" } else { "movie" };
-    let lang_param: String = langs
-        .iter()
-        .map(|l| l.to_ascii_uppercase())
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut url = format!(
-        "{}/api/v1/subtitles?api_key={}&film_name={}&type={}",
-        ep.subdl_api,
-        url_encode(api_key),
-        url_encode(&video.title),
-        kind
-    );
-    if let Some(y) = video.year {
-        url.push_str(&format!("&year={y}"));
+    tell: &(dyn Fn(&dyn Fn(&mut Found)) + Sync),
+) -> Result<(), String> {
+    let url = service_search_url(video, langs, &ep.service);
+    for attempt in 0..2 {
+        let mut buf: Vec<u8> = Vec::new();
+        let (mut lines, mut end, mut error) = (0, false, None);
+        let res = net::get_stream(&url, &[], cancel, ep.allow_local_http, true, net::MAX_BODY_BYTES as u64, SEARCH_TIMEOUT, SERVICE_WAIT_MS, |chunk, _, _| {
+            buf.extend_from_slice(chunk);
+            while let Some(i) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=i).collect();
+                let Ok(val) = serde_json::from_slice::<Value>(&line) else { continue };
+                lines += 1;
+                end |= val.get("end").is_some();
+                if val.get("error").is_some() {
+                    error = Some("The subtitle service could not complete the search.".to_string());
+                }
+                let (hits, note, done) = parse_service_line(&val);
+                if !hits.is_empty() || note.is_some() || done.is_some() {
+                    tell(&|f| {
+                        f.add(hits.clone());
+                        note.iter().for_each(|n| f.note(n.clone()));
+                        f.pending.retain(|l| Some(l) != done.as_ref());
+                    });
+                }
+            }
+            Ok(())
+        });
+        let again = attempt == 0 && lines == 0;
+        match res {
+            Ok(r) if r.status == 429 => return Err("Too many requests. Please wait a moment and try again.".to_string()),
+            Ok(r) if r.status != 200 => return Err("The subtitle service is temporarily unavailable.".to_string()),
+            Ok(_) => return error.map(Err).unwrap_or(if end { Ok(()) } else { Err("Unexpected response from the subtitle service.".to_string()) }),
+            // A line that drops now and then: one more try.
+            Err(NetError::Connection) if again && sleep_cancelable(Duration::from_millis(600), cancel) => {}
+            Err(e) => return Err(e.user_message().to_string()),
+        }
     }
-    if let Some(s) = video.season {
-        url.push_str(&format!("&season_number={s}"));
-    }
-    if let Some(e) = video.episode {
-        url.push_str(&format!("&episode_number={e}"));
-    }
-    url.push_str(&format!(
-        "&languages={}&subs_per_page=30&releases=1",
-        url_encode(&lang_param)
-    ));
-
-    let resp = get_with_retry(&url, &[("Accept", "application/json")], cancel, ep.allow_local_http)?;
-    if resp.status == 404 {
-        return Ok(Vec::new());
-    }
-    let val: Value = serde_json::from_slice(&resp.body)
-        .map_err(|_| "Unexpected response from the subtitle service.".to_string())?;
-    parse_subdl_response(&val, video, langs)
+    Err("Could not reach the subtitle service.".to_string())
 }
 
-fn parse_subdl_response(
-    val: &Value,
-    video: &ReleaseInfo,
-    requested_langs: &[String],
-) -> Result<Vec<RawHit>, String> {
-    if val.get("status").and_then(Value::as_bool) == Some(false) {
-        return Err("The subtitle service could not complete the search.".to_string());
-    }
-    let Some(subs) = val.get("subtitles").and_then(Value::as_array) else {
-        return Ok(Vec::new());
+/// One line of the answer: results, a remark about a source, or a language that is finished.
+fn parse_service_line(val: &Value) -> (Vec<RawHit>, Option<String>, Option<String>) {
+    let kind_of = |v: &Value| match v.get("src").and_then(Value::as_str) {
+        Some("subdl") => Some(ProviderKind::SubDL),
+        Some("subf2m") => Some(ProviderKind::Subf2m),
+        _ => None,
     };
-
     let mut out = Vec::new();
-    for item in subs {
-        let Some(url_str) = item
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-
-        // Filter explicit episode/season mismatches (episode == 0 indicates a season pack).
-        if let Some(vs) = video.season {
-            if let Some(cs) = value_as_u16(item.get("season")) {
-                if cs > 0 && cs != vs {
-                    continue;
-                }
-            }
-        }
-        if let Some(ve) = video.episode {
-            if let Some(ce) = value_as_u16(item.get("episode")) {
-                if ce > 0 && ce != ve {
-                    continue;
-                }
-            }
-        }
-
+    for item in val.get("subs").and_then(Value::as_array).into_iter().flatten() {
+        // A source this version does not know is left out.
+        let Some(provider) = kind_of(item) else { continue };
+        let Some(id) = item.get("id").and_then(Value::as_str).filter(|id| safe_ref(id)) else { continue };
+        let lang = normalize_iso_lang(item.get("lang").and_then(Value::as_str).unwrap_or(""));
         let mut names = Vec::new();
-        if let Some(arr) = item.get("releases").and_then(Value::as_array) {
-            for r in arr {
-                if let Some(s) = r.as_str() {
-                    push_non_empty(&mut names, s);
-                }
-            }
+        for n in item.get("names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            push_non_empty(&mut names, n);
         }
-        if let Some(s) = item.get("release_name").and_then(Value::as_str) {
-            push_non_empty(&mut names, s);
-        }
-        if let Some(s) = item.get("name").and_then(Value::as_str) {
-            push_non_empty(&mut names, s);
-        }
-        if names.is_empty() {
+        if lang.is_empty() || names.is_empty() {
             continue;
         }
-
-        let raw_lang = item
-            .get("lang")
-            .and_then(Value::as_str)
-            .or_else(|| item.get("language").and_then(Value::as_str))
-            .unwrap_or("");
-        let mut lang = normalize_iso_lang(raw_lang);
-        if lang.is_empty() {
-            if requested_langs.len() == 1 {
-                lang = requested_langs[0].clone();
-            } else {
-                continue;
-            }
-        }
-
-        let hi = value_as_bool(item.get("hi").or_else(|| item.get("hearing_impaired")));
-        let downloads = value_as_u32(
-            item.get("downloads")
-                .or_else(|| item.get("download_count")),
-        );
-
         out.push(RawHit {
-            provider: ProviderKind::SubDL,
+            provider,
             lang,
             release_names: names,
-            hearing_impaired: hi,
-            downloads,
-            download_ref: url_str.to_string(),
+            hearing_impaired: value_as_bool(item.get("hi")),
+            downloads: value_as_u32(item.get("downloads")),
+            download_ref: id.to_string(),
+            auto: value_as_bool(item.get("auto")),
+            covers: item.get("ep").is_some_and(Value::is_array),
+            alt: None,
         });
     }
-    Ok(out)
+    let note = val.get("note").and_then(|n| {
+        let name = kind_of(n)?.display_name();
+        Some(match n.get("code").and_then(Value::as_str) {
+            Some("busy") => format!("{name} is busy, try again later."),
+            _ => format!("{name} did not answer."),
+        })
+    });
+    (out, note, val.get("done").and_then(Value::as_str).map(normalize_iso_lang))
+}
+
+/// The id goes into an address, so nothing but its own letters may be in it.
+fn safe_ref(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && id.split('/').all(|p| !p.is_empty())
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'/'))
 }
 
 // ---------------------------------------------------------------------------
@@ -658,8 +717,10 @@ fn rank_dedupe_balance(
 ) -> Vec<HitRecord> {
     let mut scored: Vec<HitRecord> = Vec::with_capacity(raw_hits.len());
     for raw in raw_hits {
-        let Some((kind, score, best_idx)) = score_release(video, &raw.release_names) else {
-            continue;
+        let (kind, score, best_idx) = match score_release(video, &raw.release_names) {
+            Some(s) => s,
+            None if raw.covers => (MatchKind::TitleOnly, 0.0, 0),
+            None => continue,
         };
         let release = raw
             .release_names
@@ -674,10 +735,11 @@ fn rank_dedupe_balance(
         };
         scored.push(HitRecord {
             view: HitView {
+                key: format!("{:?}:{}", raw.provider, raw.download_ref),
                 release,
                 lang: raw.lang,
                 match_kind: match_u8,
-                provider: raw.provider.display_name().to_string(),
+                provider: if raw.auto { format!("{} AI", raw.provider.display_name()) } else { raw.provider.display_name().to_string() },
                 hearing_impaired: raw.hearing_impaired,
                 downloads: raw.downloads,
             },
@@ -685,6 +747,8 @@ fn rank_dedupe_balance(
             download_ref: raw.download_ref,
             match_kind: kind,
             score,
+            auto: raw.auto,
+            alt: raw.alt,
         });
     }
 
@@ -752,8 +816,9 @@ fn rank_dedupe_balance(
 
 fn sort_hits(hits: &mut [HitRecord]) {
     hits.sort_by(|a, b| {
-        a.match_kind
-            .cmp(&b.match_kind)
+        a.auto
+            .cmp(&b.auto)
+            .then_with(|| a.match_kind.cmp(&b.match_kind))
             .then_with(|| b.score.total_cmp(&a.score))
             .then_with(|| b.view.downloads.unwrap_or(0).cmp(&a.view.downloads.unwrap_or(0)))
     });
@@ -1054,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_subsource_and_subdl_defensively() {
+    fn parses_subsource_defensively() {
         let ss = json!({
             "success": true,
             "data": [
@@ -1071,20 +1136,66 @@ mod tests {
         assert_eq!(raw[0].downloads, Some(500));
         assert!(raw[1].hearing_impaired);
 
-        let sd = json!({
-            "status": true,
-            "subtitles": [
-                {"release_name": "Show.S01E02.1080p.WEB-DL", "url": "/subtitle/a.zip", "lang": "FA", "hi": false, "season": 1, "episode": 2, "releases": ["Show.S01E02.1080p.WEB-DL"]},
-                {"release_name": "Show.S01E03.1080p.WEB-DL", "url": "/subtitle/b.zip", "lang": "FA", "season": 1, "episode": 3},
-                {"name": "Show.S01.Pack.WEB-DL", "url": "/subtitle/c.zip", "language": "english", "hi": 1, "season": 1, "episode": 0}
-            ]
-        });
-        let ep = parse_release("Show.S01E02.1080p.WEB-DL-NTb");
-        let parsed = parse_subdl_response(&sd, &ep, &["fa".into(), "en".into()]).unwrap();
-        assert_eq!(parsed.len(), 2); // ep 3 filtered out, season pack (ep 0) kept
-        assert_eq!(parsed[0].lang, "fa");
-        assert_eq!(parsed[1].lang, "en");
-        assert!(parsed[1].hearing_impaired);
+    }
+
+    #[test]
+    fn reads_the_lines_of_the_service() {
+        let val = json!({"subs": [
+            {"src": "subdl", "id": "11-22", "lang": "fa", "names": ["Show.S01E02.1080p.WEB-DL", "Show.S01E02.1080p.WEB-DL"], "hi": false, "auto": false, "ep": [2, 2]},
+            {"src": "subdl", "id": "3-77", "lang": "fa", "names": ["Show.S01E01-E08.WEB-DL"], "hi": true, "auto": true, "ep": [1, 8]},
+            {"src": "subf2m", "id": "show-first-season/farsi_persian/5", "lang": "fa", "names": ["Show.S01E03.1080p"], "ep": null},
+            {"src": "subf2m", "id": "../../x?y=1", "lang": "fa", "names": ["bad"]},
+            {"src": "later", "id": "1", "lang": "fa", "names": ["unknown source"]},
+            {"src": "subdl", "id": "5-6", "lang": "", "names": ["no language"]}
+        ]});
+        let (raw, note, done) = parse_service_line(&val);
+        assert_eq!(raw.iter().map(|r| r.download_ref.as_str()).collect::<Vec<_>>(), ["11-22", "3-77", "show-first-season/farsi_persian/5"]);
+        assert_eq!(raw[0].release_names.len(), 1);
+        assert!(note.is_none() && done.is_none());
+        assert_eq!(parse_service_line(&json!({"note": {"src": "subf2m", "code": "busy"}})).1.unwrap(), "Subf2m is busy, try again later.");
+        assert_eq!(parse_service_line(&json!({"note": {"src": "subdl", "code": "down"}})).1.unwrap(), "SubDL did not answer.");
+        assert_eq!(parse_service_line(&json!({"done": "fa"})).2.as_deref(), Some("fa"));
+
+        // The other site's number 77 is SubDL's 3-77: one result with both places.
+        let mut f = Found { raw: Vec::new(), notes: Vec::new(), pending: vec!["fa".into()] };
+        f.add(raw);
+        f.add(parse_service_line(&json!({"subs": [{"src": "subf2m", "id": "show-first-season/farsi_persian/77", "lang": "fa", "names": ["Show.S01.Pack"]}]})).0);
+        assert_eq!(f.raw.len(), 3);
+        // Episode 3 goes, the pack that covers episode 2 stays and comes after the exact one.
+        let hits = f.outcome(&parse_release("Show.S01E02.1080p.WEB-DL-NTb"), &["fa".into()]).hits;
+        assert_eq!(hits.iter().map(|h| h.view.key.as_str()).collect::<Vec<_>>(), ["SubDL:11-22", "SubDL:3-77"]);
+        assert_eq!(hits[1].view.provider, "SubDL AI");
+        let ep = Endpoints { subsource: "a".into(), service: "S".into(), subdl_dl: "D".into(), subf2m: "F".into(), allow_local_http: false };
+        assert_eq!(
+            archive_urls(&hits[1], &ep),
+            ["D/subtitle/3-77.zip", "S/v1/file/subf2m/show-first-season/farsi_persian/77", "F/subtitles/show-first-season/farsi_persian/77/download", "S/v1/file/subdl/3-77"]
+        );
+    }
+
+    #[test]
+    fn a_machine_translation_comes_last() {
+        let vid = parse_release("Movie.2023.1080p.WEB-DL-GRP");
+        let mk = |id: &str, name: &str, auto: bool| RawHit {
+            provider: ProviderKind::SubDL,
+            lang: "fa".into(),
+            release_names: vec![name.into()],
+            hearing_impaired: false,
+            downloads: None,
+            download_ref: id.into(),
+            auto,
+            covers: false,
+                alt: None,
+        };
+        let hits = rank_dedupe_balance(&vid, vec![mk("1-1", "Movie.2023.1080p.WEB-DL", true), mk("2-2", "Movie.2023.720p.WEBRip.x265", false)], &["fa".into()]);
+        assert_eq!(hits.last().unwrap().download_ref, "1-1");
+    }
+
+    #[test]
+    fn builds_the_service_question() {
+        let film = parse_release("Dune.Part.Two.2024.1080p.WEB-DL");
+        assert_eq!(service_search_url(&film, &["fa".into(), "en".into()], "https://s"), "https://s/v2/search?t=Dune%20Part%20Two&y=2024&l=fa,en");
+        let ep = parse_release("Breaking.Bad.S05E03.720p");
+        assert_eq!(service_search_url(&ep, &["fa".into()], "https://s"), "https://s/v2/search?t=Breaking%20Bad&s=5&e=3&l=fa");
     }
 
     #[test]
@@ -1099,6 +1210,9 @@ mod tests {
                 hearing_impaired: false,
                 downloads: Some(1000 - i),
                 download_ref: format!("en_{i}"),
+                auto: false,
+                covers: false,
+                alt: None,
             });
         }
         for i in 0..20 {
@@ -1109,6 +1223,9 @@ mod tests {
                 hearing_impaired: false,
                 downloads: Some(50 - i),
                 download_ref: format!("/fa_{i}.zip"),
+                auto: false,
+                covers: false,
+                alt: None,
             });
         }
         // Duplicate of en_0 from other provider should dedupe
@@ -1119,6 +1236,9 @@ mod tests {
             hearing_impaired: false,
             downloads: Some(10),
             download_ref: "/dup.zip".into(),
+            auto: false,
+            covers: false,
+                alt: None,
         });
 
         let kept = rank_dedupe_balance(&vid, raw, &["fa".into(), "en".into()]);

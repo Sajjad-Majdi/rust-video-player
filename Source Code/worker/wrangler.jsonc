@@ -1,0 +1,23 @@
+{
+  // Subtitle search for Rust Video Player. The SubDL key is a secret: `wrangler secret put SUBDL_API_KEY`.
+  "name": "rvp-subs",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  // The answers of the inner part are kept as their Cache-Control header says, so a repeated search costs no quota.
+  // The front door sends line by line and is not cached.
+  "cache": { "enabled": true },
+  "exports": {
+    "default": { "type": "worker", "cache": { "enabled": false } },
+    "Cached": { "type": "worker", "cache": { "enabled": true } }
+  },
+  // No logs: the key is part of the SubDL address, and nobody's searches should be stored.
+  "observability": { "enabled": false },
+  "durable_objects": { "bindings": [{ "name": "QUOTA", "class_name": "Quota" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Quota"] }],
+  "ratelimits": [
+    { "name": "PER_IP", "namespace_id": "7101", "simple": { "limit": 30, "period": 60 } },
+    { "name": "TOTAL", "namespace_id": "7102", "simple": { "limit": 150, "period": 60 } }
+  ]
+}

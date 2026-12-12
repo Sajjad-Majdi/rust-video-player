@@ -12,6 +12,9 @@ pub const SETTINGS_FILE_NAME: &str = "settings.json";
 pub const MIN_SUBTITLE_SIZE: u32 = 12;
 pub const MAX_SUBTITLE_SIZE: u32 = 120;
 pub const DEFAULT_SUBTITLE_SIZE: u32 = 42;
+pub const MAX_SUBTITLE_DISTANCE: f32 = 20.0;
+/// Whole picture with bars; window full, edges cut; window full, picture pulled; real size in the middle.
+pub const VIDEO_FITS: [&str; 4] = ["fit", "fill", "stretch", "original"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowBounds {
@@ -44,8 +47,19 @@ pub struct Settings {
     pub window_bounds: Option<WindowBounds>,
     /// Resize the window height to the video shape on open (normal windows only).
     pub fit_window_to_video: bool,
-    /// "outline" or "box".
+    /// One of `VIDEO_FITS`.
+    pub video_fit: String,
+    /// Before 1.1 the look was only "outline" or "box"; read once, see `sanitize`.
+    #[serde(skip_serializing)]
     pub subtitle_style: String,
+    /// `#RRGGBB`.
+    pub subtitle_color: String,
+    /// `#RRGGBB`, or empty for no background.
+    pub subtitle_back: String,
+    /// Percent.
+    pub subtitle_back_opacity: u32,
+    /// Distance to the edge of the window in percent of its height, the same at the top and at the bottom.
+    pub subtitle_distance: f32,
     /// Look for an online subtitle when a video has none in the subtitle languages, and offer it.
     pub suggest_online_subs: bool,
 }
@@ -68,7 +82,12 @@ impl Default for Settings {
             last_open_folder: None,
             window_bounds: None,
             fit_window_to_video: true,
-            subtitle_style: "outline".to_string(),
+            video_fit: VIDEO_FITS[0].to_string(),
+            subtitle_style: String::new(),
+            subtitle_color: "#FFFFFF".to_string(),
+            subtitle_back: String::new(),
+            subtitle_back_opacity: 60,
+            subtitle_distance: 4.0,
             suggest_online_subs: true,
         }
     }
@@ -85,12 +104,32 @@ impl Settings {
         self.subtitle_size = self
             .subtitle_size
             .clamp(MIN_SUBTITLE_SIZE, MAX_SUBTITLE_SIZE);
+        if !VIDEO_FITS.contains(&self.video_fit.as_str()) {
+            self.video_fit = VIDEO_FITS[0].to_string();
+        }
+        if std::mem::take(&mut self.subtitle_style) == "box" && self.subtitle_back.is_empty() {
+            self.subtitle_back = "#000000".to_string();
+        }
+        if parse_color(&self.subtitle_color).is_none() {
+            self.subtitle_color = "#FFFFFF".to_string();
+        }
+        if parse_color(&self.subtitle_back).is_none() {
+            self.subtitle_back.clear();
+        }
+        self.subtitle_back_opacity = self.subtitle_back_opacity.clamp(10, 100);
+        self.subtitle_distance = if self.subtitle_distance.is_finite() { self.subtitle_distance.clamp(0.0, MAX_SUBTITLE_DISTANCE) } else { 4.0 };
         if let Some(ref mut wb) = self.window_bounds {
             if wb.width < 320 || wb.height < 200 {
                 self.window_bounds = None;
             }
         }
     }
+}
+
+/// `#RRGGBB` as a number.
+pub fn parse_color(s: &str) -> Option<u32> {
+    let h = s.strip_prefix('#').filter(|h| h.len() == 6 && h.is_ascii())?;
+    u32::from_str_radix(h, 16).ok()
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +203,19 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn old_box_look_becomes_a_background() {
+        let mut s: Settings = serde_json::from_str(r#"{"subtitle_style": "box"}"#).unwrap();
+        s.sanitize();
+        assert_eq!((s.subtitle_back.as_str(), s.subtitle_back_opacity), ("#000000", 60));
+        let mut t: Settings = serde_json::from_str(r#"{"subtitle_style": "outline", "subtitle_color": "red", "subtitle_distance": 99.0}"#).unwrap();
+        t.sanitize();
+        assert_eq!((t.subtitle_back.as_str(), t.subtitle_color.as_str(), t.subtitle_distance), ("", "#FFFFFF", 20.0));
+        assert!(!serde_json::to_string(&s).unwrap().contains("subtitle_style"));
+        assert_eq!(parse_color("#FF8000"), Some(0xFF8000));
+        assert_eq!(parse_color("#F80"), None);
     }
 
     #[test]

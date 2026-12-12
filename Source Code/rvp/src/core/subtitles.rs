@@ -6,7 +6,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::paths::{is_subtitle_path, is_video_path, normalize_path_key};
+use crate::core::paths::{is_audio_path, is_subtitle_path, is_video_path, normalize_path_key};
 use crate::core::playlist::natural_cmp_ci;
 
 const MAX_SUBTITLE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB safety cap
@@ -382,6 +382,28 @@ pub fn detect_language_from_filename(sub_stem: &str, video_stem: &str) -> Option
     None
 }
 
+/// Which of the files beside the video is shown at the start. A file that only has the name of the video was put there
+/// for it and counts like the first language. `shown` is the language of the subtitle the video shows by itself
+/// (`None` = it shows nothing); a file wins when its language is as good.
+pub fn choose_external_sub<'a>(
+    subs: impl Iterator<Item = &'a DiscoveredSubtitle>,
+    preferred: &[String],
+    shown: Option<Option<&str>>,
+) -> Option<usize> {
+    let rank = |lang: Option<&str>| {
+        let lang = lang.map(|l| normalize_language_tag(l).unwrap_or(l));
+        preferred.iter().position(|p| lang.is_some_and(|l| l.eq_ignore_ascii_case(p))).unwrap_or(usize::MAX)
+    };
+    let (i, r) = subs
+        .enumerate()
+        .map(|(i, d)| (i, if d.is_exact_match && d.language.is_none() { 0 } else { rank(d.language.as_deref()) }))
+        .min_by_key(|(_, r)| *r)?;
+    match shown {
+        None => Some(i),
+        Some(lang) => (r != usize::MAX && r <= rank(lang)).then_some(i),
+    }
+}
+
 fn stem_matches_video(sub_stem_lower: &str, video_stem_lower: &str) -> Option<bool> {
     if sub_stem_lower == video_stem_lower {
         return Some(true);
@@ -394,6 +416,29 @@ fn stem_matches_video(sub_stem_lower: &str, video_stem_lower: &str) -> Option<bo
         }
     }
     None
+}
+
+/// Sound files next to the video with its name (`Film.mka`, `Film.fa.mp3`): a dubbed voice in its own file.
+pub fn discover_external_audio(video_path: &Path) -> Vec<(PathBuf, Option<String>)> {
+    let (Some(parent), Some(video_stem)) = (video_path.parent(), video_path.file_stem().and_then(|s| s.to_str())) else {
+        return Vec::new();
+    };
+    let video_stem_lower = video_stem.to_lowercase();
+    let mut found: Vec<(PathBuf, Option<String>)> = fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .map(|e| e.path())
+        .filter(|p| is_audio_path(p))
+        .filter_map(|p| {
+            let stem = p.file_stem()?.to_str()?.to_owned();
+            stem_matches_video(&stem.to_lowercase(), &video_stem_lower)?;
+            Some((p, detect_language_from_filename(&stem, video_stem)))
+        })
+        .collect();
+    found.sort_by(|a, b| natural_cmp_ci(&a.0.to_string_lossy(), &b.0.to_string_lossy()));
+    found
 }
 
 /// Discover external subtitle files next to `video_path` and inside `Subs/` or `Subtitles/`.
@@ -568,6 +613,21 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn the_best_file_beside_the_video_is_shown() {
+        let f = |lang: Option<&str>, exact: bool| DiscoveredSubtitle { path: PathBuf::new(), language: lang.map(str::to_string), title: String::new(), is_exact_match: exact };
+        let fa = ["fa".to_string()];
+        let pick = |v: &[DiscoveredSubtitle], p: &[String], shown: Option<Option<&str>>| choose_external_sub(v.iter(), p, shown);
+        let (en, per, same) = (f(Some("en"), false), f(Some("fa"), false), f(None, true));
+        assert_eq!(pick(&[en.clone(), per.clone()], &fa, None), Some(1));
+        assert_eq!(pick(&[en.clone()], &fa, None), Some(0), "better than nothing");
+        assert_eq!(pick(&[en.clone()], &fa, Some(Some("per"))), None, "the film has Persian inside");
+        assert_eq!(pick(&[en.clone()], &fa, Some(Some("eng"))), None);
+        assert_eq!(pick(&[en.clone(), per], &fa, Some(Some("fas"))), Some(1), "the file wins");
+        assert_eq!(pick(&[en, same], &fa, Some(Some("fa"))), Some(1), "same name as the film");
+        assert_eq!(pick(&[], &fa, None), None);
     }
 
     #[test]

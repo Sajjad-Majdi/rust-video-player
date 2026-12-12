@@ -13,13 +13,14 @@ pub mod gfx;
 mod lists;
 mod updates;
 mod panels;
+mod subs;
 pub mod theme;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use rust_video_player::core::keymap::{key_from_win32, seek_percent_command, KeyAction, KeyCode, Modifiers, UiAction};
-use rust_video_player::{clamp_speed, clamp_volume, is_subtitle_path, is_video_path, Command, PlayerState, SeekMode, Settings, SubSlot, SubtitleTrack};
+use rust_video_player::{clamp_speed, clamp_volume, is_audio_path, is_subtitle_path, is_video_path, Command, PlayerState, SeekMode, Settings, SubSlot, SubtitleTrack};
 
 use crate::ui_api::{HitZone, MouseButton, PaintCx, PaintResult, RecentItem, Ui, UiData, UiEvent};
 
@@ -75,8 +76,7 @@ pub const G_LIST: u8 = 6;
 pub const G_LANG: u8 = 7;
 /// Online results: the row, its "bottom" button and its "top" button.
 pub const G_HIT: u8 = 8;
-pub const G_HITB: u8 = 9;
-pub const G_HITT: u8 = 10;
+pub const G_FIT: u8 = 9;
 
 pub const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 pub const SUB_SIZES: [u32; 4] = [34, 42, 52, 64];
@@ -103,6 +103,7 @@ pub enum Id {
     Time,
     AvBtn,
     SpeedBtn,
+    FitBtn,
     MoreBtn,
     FullBtn,
     ListBtn,
@@ -126,6 +127,9 @@ pub enum Id {
     /// 0 bottom, 1 top.
     SlotSeg(u8),
     SubFind,
+    /// Subtitle or sound from a file of this PC.
+    SubFile,
+    AudioFile,
     SubLangs,
     SubRetry,
     SubSync,
@@ -141,6 +145,7 @@ pub enum Id {
     UpdRow,
     /// Keys of tweens only.
     UpdAnim(u8),
+    Text(u8, u8),
     ResumeStart,
     ResumePill,
     UpNext,
@@ -157,6 +162,9 @@ pub enum Id {
     Chip(u8),
     Switch(u8),
     Seg(u8, u8),
+    /// Colour samples: 0 text, 1 background.
+    Swatch(u8, u8),
+    Slider(u8),
     SheetScroll,
 }
 
@@ -181,6 +189,7 @@ impl Id {
                 | Id::Time
                 | Id::AvBtn
                 | Id::SpeedBtn
+                | Id::FitBtn
                 | Id::MoreBtn
                 | Id::FullBtn
                 | Id::ListBtn
@@ -195,7 +204,7 @@ impl Id {
                 | Id::UpNextCancel
         )
     }
-    /// Parts of the playlist drawer.
+    /// Parts of the playlist panel.
     fn is_drawer(self) -> bool {
         matches!(self, Id::DrawerBg | Id::DrawerClose | Id::ListSort | Id::ListAuto | Id::ListFolder | Id::Row(G_LIST, _))
     }
@@ -210,6 +219,8 @@ impl Id {
                 | Id::MoreBack
                 | Id::SlotSeg(_)
                 | Id::SubFind
+                | Id::SubFile
+                | Id::AudioFile
                 | Id::SubLangs
                 | Id::SubRetry
                 | Id::SubSync
@@ -219,7 +230,7 @@ impl Id {
     fn is_sheet(self) -> bool {
         matches!(
             self,
-            Id::SheetBg | Id::UpdRow | Id::SheetClose | Id::SheetTab(_) | Id::Chip(_) | Id::Switch(_) | Id::Seg(..) | Id::SheetScroll
+            Id::SheetBg | Id::UpdRow | Id::SheetClose | Id::SheetTab(_) | Id::Chip(_) | Id::Switch(_) | Id::Seg(..) | Id::Swatch(..) | Id::Slider(_) | Id::SheetScroll
         )
     }
     /// Background ids only block clicks; they have no hover look.
@@ -241,6 +252,8 @@ pub struct Hit {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PopKind {
     Speed,
+    /// How the picture sits in the window.
+    Fit,
     Av,
     File,
     More,
@@ -309,6 +322,7 @@ impl Popup {
 pub enum DragKind {
     Video(PathBuf),
     Sub(PathBuf),
+    Audio(PathBuf),
     Bad,
 }
 
@@ -407,6 +421,9 @@ pub(crate) struct S {
     pub chrome_tw: Tween,
     pub last_act: f64,
     pub sub_tw: Tween,
+    /// Fill, stretch, original: how much of each the picture has now, and what the host knows.
+    pub fit_tw: [Tween; 3],
+    pub fit_sent: [f32; 3],
     pub sub_sent: u32,
     pub sheet_shift: Tween,
 
@@ -479,6 +496,13 @@ pub(crate) struct S {
     pub scroll_shown: f64,
     pub sheet_content_h: f32,
     pub scroll_drag: Option<(f32, f32)>,
+    pub slider_drag: Option<u8>,
+    /// Left and right end of the tracks.
+    pub slider_geom: [(f32, f32); 2],
+    /// Subtitles on the picture: bottom, top.
+    pub sub_view: [subs::SubView; 2],
+    /// Until then an example shows the look that was just chosen.
+    pub sub_sample: f64,
     pub chip_sel: Tween,
 
     // feedback
@@ -525,15 +549,12 @@ pub(crate) struct S {
     // playlist and subtitle places
     pub pl_y: HashMap<(String, usize), Tween>,
     pub pl_drag: Option<lists::PlDrag>,
-    /// The playlist drawer; stays open next to the film until it is closed.
+    /// Online results, one list per language.
+    pub hit_lists: HashMap<String, lists::HitList>,
+    /// The playlist panel; stays open until it is closed.
     pub drawer: Option<Popup>,
     pub dr_rows: Vec<(Id, R)>,
-    /// 1 when the window is wide enough to push the film, 0 when the drawer lies over it.
-    pub dr_push: Tween,
     pub dr_cur: Option<usize>,
-    /// Window width, and the part of it the drawer takes from the film on the right.
-    pub full_w: f32,
-    pub inset: f32,
     /// List area of the playlist and its scroll offset.
     pub pl_view: (R, f32),
     pub sub_slot: SubSlot,
@@ -588,6 +609,8 @@ impl S {
             chrome_tw: Tween::new(1.0),
             last_act: 0.0,
             sub_tw: Tween::new(0.0),
+            fit_tw: [Tween::new(0.0), Tween::new(0.0), Tween::new(0.0)],
+            fit_sent: [0.0; 3],
             sub_sent: u32::MAX,
             sheet_shift: Tween::new(0.0),
             theme_cur: String::new(),
@@ -646,6 +669,10 @@ impl S {
             scroll_shown: -10.0,
             sheet_content_h: 0.0,
             scroll_drag: None,
+            slider_drag: None,
+            slider_geom: Default::default(),
+            sub_view: Default::default(),
+            sub_sample: 0.0,
             chip_sel: Tween::new(0.0),
             flash: None,
             skip: None,
@@ -681,12 +708,10 @@ impl S {
             last_full: false,
             pl_y: HashMap::new(),
             pl_drag: None,
+            hit_lists: HashMap::new(),
             drawer: None,
             dr_rows: Vec::new(),
-            dr_push: Tween::new(1.0),
             dr_cur: None,
-            full_w: 960.0,
-            inset: 0.0,
             pl_view: (R::default(), 0.0),
             sub_slot: SubSlot::Bottom,
             drop_tw: Tween::new(0.0),
@@ -949,7 +974,7 @@ impl S {
             let v = if st.muted { 0.0 } else { st.volume as f32 };
             self.vol_disp.out(v, now, 0.2);
         }
-        let sheet_shift = if self.sheet_open && self.w >= 720.0 { 1.0 } else { 0.0 };
+        let sheet_shift = if (self.sheet_open || self.drawer_open()) && self.w >= 720.0 { 1.0 } else { 0.0 };
         self.sheet_shift.out(sheet_shift, now, 0.25);
 
         // Pending seek done once the engine is there.
@@ -967,6 +992,7 @@ impl S {
         let busy = self.pop.is_some()
             || self.upd_open
             || self.sheet_open
+            || self.drawer_open()
             || self.seek_drag
             || self.vol_drag
             || self.drag.is_some()
@@ -999,7 +1025,22 @@ impl S {
         } else if !st.has_media() {
             self.sub_sent = px;
         }
-        self.hide_cursor = st.is_playing() && !self.chrome_on && self.pointer_in && self.pop.is_none() && !self.upd_open && !self.sheet_open && !self.hover.is_drawer();
+        // The picture glides from one way to the other.
+        let mode = panels::fit_index(data.settings);
+        for (i, t) in self.fit_tw.iter_mut().enumerate() {
+            let to = if mode == i + 1 { 1.0 } else { 0.0 };
+            if st.has_media() {
+                t.out(to, now, 0.28);
+            } else {
+                t.snap(to);
+            }
+        }
+        let w = [0, 1, 2].map(|i| self.fit_tw[i].at(now));
+        if w != self.fit_sent {
+            self.fit_sent = w;
+            out.push(Command::SetVideoFit { fill: w[0], stretch: w[1], original: w[2] });
+        }
+        self.hide_cursor = st.is_playing() && !self.chrome_on && self.pointer_in && self.pop.is_none() && !self.upd_open && !self.sheet_open && !self.drawer_open();
     }
 
     fn timers(&mut self, st: &PlayerState, data: &UiData, now: f64, out: &mut Vec<Command>) {
@@ -1162,6 +1203,7 @@ impl S {
     fn pop_button(&self) -> Id {
         match self.pop.as_ref().map(|p| (p.kind, p.at.is_some())) {
             Some((PopKind::Speed, _)) => Id::SpeedBtn,
+            Some((PopKind::Fit, _)) => Id::FitBtn,
             Some((PopKind::Av, _)) => Id::AvBtn,
             Some((PopKind::More, _)) => Id::MoreBtn,
             Some((PopKind::List, _)) => Id::ListBtn,
@@ -1257,6 +1299,7 @@ impl S {
             Id::Time => self.time_remaining = !self.time_remaining,
             Id::AvBtn => self.toggle_popup(PopKind::Av, None, now),
             Id::SpeedBtn => self.toggle_popup(PopKind::Speed, None, now),
+            Id::FitBtn => self.toggle_popup(PopKind::Fit, None, now),
             Id::MoreBtn => self.toggle_popup(PopKind::More, None, now),
             Id::FullBtn => out.push(Command::ToggleFullscreen),
             Id::Orb => out.push(Command::OpenDialog),
@@ -1337,21 +1380,25 @@ impl S {
                 },
                 out,
             ),
-            Id::Seg(row, i) => self.update_settings(
-                data,
-                |s| match row {
-                    0 => s.subtitle_size = SUB_SIZES[(i as usize).min(3)],
-                    1 => s.subtitle_style = if i == 0 { "outline".into() } else { "box".into() },
-                    _ => {
-                        s.preferred_sub_langs = match i {
-                            0 => vec!["fa".to_string()],
-                            1 => vec!["en".to_string()],
-                            _ => vec!["fa".to_string(), "en".to_string()],
+            Id::Swatch(row, i) => {
+                self.show_sub_sample(now);
+                let i = i as usize;
+                self.update_settings(
+                    data,
+                    |s| {
+                        if row == 0 {
+                            s.subtitle_color = subs::COLORS[i.min(5)].into();
+                        } else {
+                            s.subtitle_back = subs::BACKS[i.min(5)].into();
                         }
-                    }
-                },
-                out,
-            ),
+                    },
+                    out,
+                )
+            }
+            Id::Seg(0, i) => {
+                self.show_sub_sample(now);
+                self.update_settings(data, |s| s.subtitle_size = SUB_SIZES[(i as usize).min(3)], out)
+            }
             _ => {}
         }
     }
@@ -1457,6 +1504,9 @@ impl S {
         if self.vol_drag {
             self.vol_from_x(x, st.muted, out);
         }
+        if let Some(i) = self.slider_drag {
+            self.slide_to(i, x, data, now, out);
+        }
         if let Some((sy, off)) = self.scroll_drag {
             if let Some((r, _, _)) = self.sheet_geom {
                 let max = (self.sheet_content_h - r.h).max(1.0);
@@ -1481,7 +1531,11 @@ impl S {
             self.list_move(y, data, now);
         }
         let holding = self.pl_drag.as_ref().map(|d| d.active).unwrap_or(false);
-        let id = if holding { Id::DrawerBg } else { self.hit_id(x, y) };
+        let id = match self.slider_drag {
+            Some(i) => Id::Slider(i),
+            None if holding => Id::DrawerBg,
+            None => self.hit_id(x, y),
+        };
         self.set_hover(id, now);
         self.seek_hover = id == Id::Seek || self.seek_drag;
         self.seek_grow.out(if self.seek_hover { 1.0 } else { 0.0 }, now, 0.18);
@@ -1510,7 +1564,7 @@ impl S {
         if id != self.tip_block {
             self.tip_block = Id::None;
         }
-        let tip = if self.pop.is_some() || self.upd_open || self.seek_drag || self.vol_drag || id == self.tip_block {
+        let tip = if (self.pop.is_some() && !matches!(id, Id::SubFile | Id::AudioFile)) || self.upd_open || self.seek_drag || self.vol_drag || id == self.tip_block {
             None
         } else {
             self.tip_for(id, st, data)
@@ -1585,14 +1639,17 @@ impl S {
             }
             Id::Time => s(if self.time_remaining { "Show elapsed time" } else { "Show time left" }, ""),
             Id::AvBtn => s("Audio and subtitles", "C"),
+            Id::SubFile => s("Subtitle file from this PC", ""),
+            Id::AudioFile => s("Sound file from this PC", ""),
             Id::ListBtn => s("Playlist", ""),
             Id::SpeedBtn => s("Speed", "[  ]"),
+            Id::FitBtn => s("Picture size", ""),
             Id::MoreBtn => s("More", ""),
             Id::FullBtn => {
                 if st.fullscreen {
-                    s("Exit full screen", "F")
+                    s("Exit full screen", "Enter")
                 } else {
-                    s("Full screen", "F")
+                    s("Full screen", "Enter")
                 }
             }
             Id::Pin => {
@@ -1605,7 +1662,7 @@ impl S {
             Id::UpdBtn => Some((updates::button_tip(data.update), String::new(), true)),
             Id::Gear => below("Settings", "Ctrl+,"),
             Id::Min => below("Minimize", ""),
-            Id::Max => below(if st.fullscreen { "Exit full screen" } else { "Full screen" }, "F"),
+            Id::Max => below(if st.fullscreen { "Exit full screen" } else { "Full screen" }, "Enter"),
             Id::Close => below("Close", ""),
             Id::DrawerClose => below("Hide playlist", ""),
             Id::TitleTab => st.path.as_ref().map(|p| (p.clone(), String::new(), true)),
@@ -1663,11 +1720,12 @@ impl S {
         let own = match self.pop.as_ref().map(|p| p.kind) {
             Some(PopKind::Av) => Id::AvBtn,
             Some(PopKind::Speed) => Id::SpeedBtn,
+            Some(PopKind::Fit) => Id::FitBtn,
             Some(PopKind::List) => Id::ListBtn,
             Some(PopKind::More) => Id::MoreBtn,
             _ => Id::None,
         };
-        let switch = own != id && matches!(id, Id::AvBtn | Id::SpeedBtn | Id::ListBtn | Id::MoreBtn);
+        let switch = own != id && matches!(id, Id::AvBtn | Id::SpeedBtn | Id::FitBtn | Id::ListBtn | Id::MoreBtn);
         if self.pop.is_some() && !id.is_popup() && !switch {
             self.close_popup(now);
             self.swallow = true;
@@ -1676,12 +1734,6 @@ impl S {
         // The update card closes the same way.
         if self.upd_open && !matches!(id, Id::UpdBtn | Id::UpdGo | Id::UpdLater | Id::CardBg) {
             self.close_popup(now);
-            self.swallow = true;
-            return;
-        }
-        // Over the film (narrow window) the drawer closes like a popup.
-        if self.drawer_open() && self.dr_push.target() < 0.5 && !id.is_drawer() && !id.is_popup() && id != Id::ListBtn {
-            self.close_drawer(now);
             self.swallow = true;
             return;
         }
@@ -1705,6 +1757,10 @@ impl S {
                 self.vol_drag = true;
                 self.vol_knob.out(1.0, now, 0.15);
                 self.vol_from_x(x, st.muted, out);
+            }
+            Id::Slider(i) => {
+                self.slider_drag = Some(i);
+                self.slide_to(i, x, data, now, out);
             }
             Id::SheetScroll => {
                 if let Some((r, _, _)) = self.sheet_geom {
@@ -1758,7 +1814,7 @@ impl S {
             self.release(now);
             return;
         }
-        if self.scroll_drag.take().is_some() {
+        if self.scroll_drag.take().is_some() || self.slider_drag.take().is_some() {
             self.release(now);
             return;
         }
@@ -1809,6 +1865,10 @@ impl S {
         }
         if let Some(pop) = &mut self.pop {
             if id.is_popup() {
+                // A list of results takes the wheel until it is at its end.
+                if self.hit_lists.values_mut().any(|l| l.wheel(x, y, -delta * lists::HIT_H, now)) {
+                    return;
+                }
                 pop.scroll -= delta * 36.0;
                 // Clamped while drawing (content height is known there).
                 pop.scroll_tw.out(pop.scroll, now, 0.16);
@@ -1897,12 +1957,18 @@ impl S {
                     self.move_focus(back, true, now);
                     return;
                 }
-                KeyCode::Left | KeyCode::Right if self.focus_vis && matches!(self.focus, Some(Id::Chip(_) | Id::Seg(..) | Id::SheetTab(_))) => {
+                KeyCode::Left | KeyCode::Right if self.focus_vis && matches!(self.focus, Some(Id::Slider(_))) => {
+                    if let Some(Id::Slider(i)) = self.focus {
+                        self.step_slider(i, if k == KeyCode::Left { -1.0 } else { 1.0 }, data, now, out);
+                    }
+                    return;
+                }
+                KeyCode::Left | KeyCode::Right if self.focus_vis && matches!(self.focus, Some(Id::Chip(_) | Id::Seg(..) | Id::Swatch(..) | Id::SheetTab(_))) => {
                     self.move_focus(k == KeyCode::Left, true, now);
                     return;
                 }
-                KeyCode::Enter => {
-                    if let (true, Some(f)) = (self.focus_vis, self.focus) {
+                KeyCode::Enter if self.focus_vis && self.focus.is_some() => {
+                    if let Some(f) = self.focus {
                         self.flash_press(f, now);
                         self.activate(f, st, data, now, out);
                     }
@@ -1936,7 +2002,7 @@ impl S {
                     return;
                 }
             }
-            if !st.fullscreen && self.drawer_open() {
+            if self.drawer_open() {
                 self.close_drawer(now);
                 return;
             }
@@ -2146,6 +2212,14 @@ impl S {
             KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Left | KeyCode::Right if n > 0 => {
                 let pop = self.pop.as_mut().unwrap();
                 let cur = pop.hl.filter(|i| *i < n);
+                // At the edge of a result list the list moves, not the highlight.
+                if let (Some(i), KeyCode::Up | KeyCode::Down) = (cur, k) {
+                    let (id, r) = self.pop_rows[i];
+                    let down = k == KeyCode::Down;
+                    if matches!(id, Id::Row(G_HIT, _)) && self.hit_lists.values_mut().any(|l| l.step(r, down, now)) {
+                        return true;
+                    }
+                }
                 let idx = match k {
                     KeyCode::Up => cur.map(|i| (i + n - 1) % n).unwrap_or(n - 1),
                     KeyCode::Tab if mods.shift => cur.map(|i| (i + n - 1) % n).unwrap_or(n - 1),
@@ -2161,7 +2235,7 @@ impl S {
                             if k == KeyCode::Right {
                                 if let Some(i) = cur {
                                     let id = self.pop_rows[i].0;
-                                    if id == Id::Row(G_MORE, 2) || id == Id::Row(G_MORE, 3) {
+                                    if matches!(id, Id::Row(G_MORE, 2..=4)) {
                                         self.activate_row(id, st, data, now, out);
                                     }
                                 }
@@ -2209,12 +2283,10 @@ impl S {
                 true
             }
             KeyCode::Enter => {
-                if let Some(i) = self.pop.as_ref().and_then(|p| p.hl) {
-                    if let Some((id, _)) = self.pop_rows.get(i).copied() {
-                        self.flash_press(id, now);
-                        self.activate(id, st, data, now, out);
-                    }
-                }
+                // Nothing chosen here: Enter keeps its meaning for the window.
+                let Some((id, _)) = self.pop.as_ref().and_then(|p| p.hl).and_then(|i| self.pop_rows.get(i).copied()) else { return false };
+                self.flash_press(id, now);
+                self.activate(id, st, data, now, out);
                 true
             }
             _ => false,
@@ -2303,6 +2375,10 @@ impl S {
                     out.push(Command::AddSubFileIn { slot: other, path });
                 }
             }
+            DragKind::Audio(path) => {
+                self.show_pill("Sound added", Some(gfx::ic::VOL3), None, false, now);
+                out.push(Command::AddAudioFile { path });
+            }
             DragKind::Bad => {
                 self.bad_at = now;
                 if st.has_media() {
@@ -2325,6 +2401,9 @@ pub fn classify(paths: &[PathBuf], has_media: bool) -> DragKind {
     if has_media {
         if let Some(s) = paths.iter().find(|p| is_subtitle_path(p)) {
             return DragKind::Sub(s.clone());
+        }
+        if let Some(a) = paths.iter().find(|p| is_audio_path(p)) {
+            return DragKind::Audio(a.clone());
         }
     }
     DragKind::Bad
@@ -2458,11 +2537,6 @@ impl PlayerUi {
         }
     }
 
-    /// Width the drawer took from the film in the last frame.
-    pub fn drawer_width(&self) -> f32 {
-        self.s.inset
-    }
-
     /// Where a control was drawn in the last frame (tests and the offscreen renderer).
     pub fn rect_of(&self, id: Id) -> Option<R> {
         self.s.hit_rect(id)
@@ -2477,8 +2551,7 @@ impl PlayerUi {
 impl Ui for PlayerUi {
     fn paint(&mut self, cx: &mut PaintCx, st: &PlayerState, now: f64) -> PaintResult {
         let s = &mut self.s;
-        s.full_w = cx.width;
-        s.w = cx.width - s.inset;
+        s.w = cx.width;
         s.h = cx.height;
         s.dpi = cx.dpi;
         s.sync(st, &cx.data, now);
@@ -2497,9 +2570,9 @@ impl Ui for PlayerUi {
             clk.keep();
         }
         let mot = if cx.data.reduced_motion { 0.0 } else { 1.0 };
-        s.layout_drawer(&clk);
         let mut p = P::new(cx.d2d, g, tx, pal, mot, s.w, cx.height);
         s.hits.clear();
+        s.hit_lists.values_mut().for_each(|l| l.view = R::default());
         s.pop_rows.clear();
         s.dr_rows.clear();
         s.paint_all(&mut p, st, &cx.data, &clk);
@@ -2508,7 +2581,6 @@ impl Ui for PlayerUi {
             animating: clk.animating(),
             wake_at: clk.wake(),
             hide_cursor: s.hide_cursor,
-            drawer: s.inset,
         }
     }
 
@@ -2538,8 +2610,7 @@ impl Ui for PlayerUi {
             }
             UiEvent::Drop { y, paths, .. } => s.drop(y, &paths, st, now, &mut out),
             UiEvent::Resize { width, height } => {
-                s.full_w = width;
-                s.w = width - s.inset;
+                s.w = width;
                 s.h = height;
                 if s.tip_id != Id::None {
                     s.tip_id = Id::None;
@@ -2557,6 +2628,7 @@ impl Ui for PlayerUi {
                     s.vol_drag = false;
                     s.press_video = None;
                     s.scroll_drag = None;
+                    s.slider_drag = None;
                     s.pl_drag = None;
                 }
             }
@@ -2576,7 +2648,6 @@ impl Ui for PlayerUi {
                 Id::Max => HitZone::Maximize,
                 Id::Close => HitZone::Close,
                 Id::TabBg => HitZone::Caption,
-                Id::DrawerBg if y < 36.0 => HitZone::Caption,
                 _ => HitZone::Client,
             };
         }
@@ -2610,6 +2681,7 @@ mod tests {
             online: Box::leak(Box::new(crate::ui_api::OnlineSubs::default())),
             playlist: &[],
             update: Box::leak(Box::default()),
+            sub_text: Box::leak(Box::default()),
         }
     }
 
@@ -2853,8 +2925,8 @@ mod tests {
         let d = data(&s, &k, 1);
         let mut st = playing();
         st.subtitle_tracks = vec![
-            SubtitleTrack { id: 1, title: "Persian".into(), lang: Some("fa".into()), external: true, external_path: Some("a.fa.srt".into()), selected: true, selected_top: false },
-            SubtitleTrack { id: 2, title: "English".into(), lang: Some("en".into()), external: true, external_path: Some("a.en.srt".into()), selected: false, selected_top: false },
+            SubtitleTrack { id: 1, title: "Persian".into(), lang: Some("fa".into()), external: true, external_path: Some("a.fa.srt".into()), selected: true, selected_top: false, codec: None },
+            SubtitleTrack { id: 2, title: "English".into(), lang: Some("en".into()), external: true, external_path: Some("a.en.srt".into()), selected: false, selected_top: false, codec: None },
         ];
         let mut ui = PlayerUi::with_font(None);
 
@@ -2876,7 +2948,7 @@ mod tests {
         assert!(click_id(&mut ui, Id::DelayMinus, 1.3).contains(&Command::AdjustSubDelayIn { slot: SubSlot::Bottom, delta: -0.1 }));
         assert!(click_id(&mut ui, Id::DelayReset, 1.4).contains(&Command::SetSubDelayIn { slot: SubSlot::Bottom, seconds: 0.0 }));
         // Index n_sub + 1 (3) is "Add subtitle file...".
-        assert!(click_id(&mut ui, Id::Row(G_SUB, 3), 1.5).contains(&Command::AddSubDialogIn { slot: SubSlot::Bottom }));
+        assert!(click_id(&mut ui, Id::SubFile, 1.5).contains(&Command::AddSubDialogIn { slot: SubSlot::Bottom }));
 
         // Switch to Top via Id::SlotSeg(1).
         ui.s.toggle_popup(PopKind::Av, None, 2.0);
@@ -2887,7 +2959,7 @@ mod tests {
         assert!(click_id(&mut ui, Id::DelayPlus, 2.4).contains(&Command::AdjustSubDelayIn { slot: SubSlot::Top, delta: 0.1 }));
         assert!(click_id(&mut ui, Id::DelayMinus, 2.5).contains(&Command::AdjustSubDelayIn { slot: SubSlot::Top, delta: -0.1 }));
         assert!(click_id(&mut ui, Id::DelayReset, 2.6).contains(&Command::SetSubDelayIn { slot: SubSlot::Top, seconds: 0.0 }));
-        assert!(click_id(&mut ui, Id::Row(G_SUB, 3), 2.7).contains(&Command::AddSubDialogIn { slot: SubSlot::Top }));
+        assert!(click_id(&mut ui, Id::SubFile, 2.7).contains(&Command::AddSubDialogIn { slot: SubSlot::Top }));
 
         // Switch back to Bottom via Id::SlotSeg(0).
         ui.s.toggle_popup(PopKind::Av, None, 3.0);

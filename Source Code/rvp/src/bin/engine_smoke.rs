@@ -82,7 +82,7 @@ fn main() {
             std::thread::sleep(Duration::from_millis(15));
         }
         let shot = out.join(format!("shot{i}.png"));
-        let r = eng.screenshot(&shot);
+        let r = eng.screenshot(&shot, false);
         println!("{}: loaded {} in {:?} ms, dur {:.1}, pos {:.2}, size {:?}, audio {}, subs {}, err {:?}, shot {:?}",
             f.file_name().unwrap().to_string_lossy(), loaded, first_ms, dur, pos, size.map(|s| (s.width, s.height)), na, ns, err, r.map(|_| shot.display().to_string()));
         eng.seek_abs(1.0, SeekMode::Exact);

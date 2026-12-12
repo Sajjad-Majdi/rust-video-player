@@ -449,7 +449,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             row("Previous / next file", &["P", "N"], &["p", "n"]),
             row("Open file", &["Ctrl+O"], &["ctrl+o"]),
             row("Close video", &["Ctrl+W"], &["ctrl+w"]),
-            row("Full screen", &["F", "F11"], &["f", "f11"]),
+            row("Full screen", &["Enter", "F11"], &["enter", "f11"]),
             row("Close popup, then leave full screen", &["Esc"], &["esc"]),
             row("Always on top", &["T"], &["t"]),
             row("Settings", &["Ctrl+,"], &["ctrl+,"]),
@@ -582,7 +582,7 @@ impl Keymap {
                 },
             ),
             b(KeyCode::M, Mod::NONE, Cond::Always, "Mute / Unmute", Command::ToggleMute),
-            b(KeyCode::F, Mod::NONE, Cond::Always, "Toggle fullscreen", Command::ToggleFullscreen),
+            b(KeyCode::Enter, Mod::NONE, Cond::Always, "Toggle fullscreen", Command::ToggleFullscreen),
             b(KeyCode::F11, Mod::NONE, Cond::Always, "Toggle fullscreen", Command::ToggleFullscreen),
             b(
                 KeyCode::Escape,
@@ -832,7 +832,8 @@ mod tests {
         assert_eq!(km.resolve_spec("up", &st), Some(Command::AdjustVolume { delta: 5.0 }));
         assert_eq!(km.resolve_spec("down", &st), Some(Command::AdjustVolume { delta: -5.0 }));
         assert_eq!(km.resolve_spec("m", &st), Some(Command::ToggleMute));
-        assert_eq!(km.resolve_spec("f", &st), Some(Command::ToggleFullscreen));
+        assert_eq!(km.resolve_spec("enter", &st), Some(Command::ToggleFullscreen));
+        assert_eq!(km.resolve_spec("f", &st), None);
         assert_eq!(km.resolve_spec("[", &st), Some(Command::AdjustSpeed { delta: -0.25 }));
         assert_eq!(km.resolve_spec("]", &st), Some(Command::AdjustSpeed { delta: 0.25 }));
         assert_eq!(km.resolve_spec("backspace", &st), Some(Command::ResetSpeed));

@@ -74,6 +74,8 @@ pub enum Command {
     PlayPlaylistIndex { index: usize },
     /// Reserve vertical pixels above the bottom edge so subtitles sit above the control bar.
     SetSubMargin { margin_px: u32 },
+    /// How the picture sits in the window: how far (0..1) it is from "fit" to each of the other three ways.
+    SetVideoFit { fill: f32, stretch: f32, original: f32 },
     /// Persist a new UI theme identifier.
     SetTheme { theme_id: String },
     /// Persist updated settings from the UI settings screen.
@@ -122,6 +124,9 @@ pub enum Command {
     SelectSubIn { slot: SubSlot, id: Option<i64> },
     AddSubFileIn { slot: SubSlot, path: PathBuf },
     AddSubDialogIn { slot: SubSlot },
+    /// Sound from another file: pick it, or add and play `path`.
+    AddAudioDialog,
+    AddAudioFile { path: PathBuf },
     AdjustSubDelayIn { slot: SubSlot, delta: f64 },
     SetSubDelayIn { slot: SubSlot, seconds: f64 },
     /// Bottom subtitle goes to the top and the other way round.

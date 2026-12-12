@@ -26,7 +26,6 @@ const USER_AGENT: &str = concat!("RustVideoPlayer/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT_MS: i32 = 8_000;
 const SEND_TIMEOUT_MS: i32 = 10_000;
 const RECV_TIMEOUT_MS: i32 = 15_000;
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MAX_BODY_BYTES: usize = 30 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -166,6 +165,7 @@ pub fn get(
     headers: &[(&str, &str)],
     cancel: &AtomicBool,
     allow_local_http: bool,
+    total: Duration,
 ) -> Result<HttpResponse, NetError> {
     let mut body = Vec::new();
     let resp = get_stream(
@@ -175,7 +175,7 @@ pub fn get(
         allow_local_http,
         false,
         MAX_BODY_BYTES as u64,
-        TOTAL_TIMEOUT,
+        total,
         RECV_TIMEOUT_MS,
         |chunk, _done, _total| {
             body.extend_from_slice(chunk);

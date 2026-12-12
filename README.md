@@ -8,12 +8,15 @@ and plays with [libmpv](https://mpv.io).
 - Plays mp4, mkv, webm, avi, mov and more: H.264, HEVC, VP9 and AV1, with hardware decoding.
 - The film owns the window. The controls float over it and go away while you watch.
 - Continue watching: the start screen lists your last films, and each one opens where you left it.
+- Subtitle look: size, colour, background, opacity and distance from the edge.
+- Switch between the sound tracks of a film, or play the sound from another file.
+- Picture size: fit, fill, stretch or original size, each shown as a small picture.
 - Playlist: the other videos of the folder. Drag to reorder, sort by name, auto play next.
 - Two subtitles at once, one at the bottom and one at the top, each with its own delay. Persian and other
   right-to-left text is drawn correctly, also from old cp1256 files.
 - "Fix timing automatically" moves a subtitle that does not match the sound (other frame rate, cut or added scenes).
 - Seven themes, a shortcut for everything, and no work at all while the film is paused.
-- No account, no ads, no tracking. The player asks the network only for updates.
+- No account, no ads, no tracking. The player uses the network only for updates and to find subtitles.
 
 | | |
 |---|---|
@@ -21,7 +24,9 @@ and plays with [libmpv](https://mpv.io).
 
 ## Download
 
-Get the setup from the [Releases](../../releases) page:
+New here? Install the [full setup of 1.0.0](../../releases/download/v1.0.0/RustVideoPlayer-1.0.0-setup.exe). It brings the
+video engine, and the player then offers the small update to the newest version. A new full setup comes out only when the
+engine changes. All files are on the [Releases](../../releases) page:
 
 | File | What it is |
 |---|---|
@@ -47,7 +52,7 @@ The files are not code-signed, so Windows SmartScreen may warn on the first star
 | Space or K | Play / pause |
 | Left, Right | 5 seconds back / forward |
 | Up, Down or the wheel | Volume (up to 150 %) |
-| F, F11 or double click | Full screen |
+| Enter, F11 or double click | Full screen |
 | N, P | Next / previous file |
 | `[`, `]` | Slower / faster |
 | M | Mute |
@@ -56,10 +61,16 @@ The files are not code-signed, so Windows SmartScreen may warn on the first star
 
 The full list is in Settings > Shortcuts.
 
-## Not ready yet
+## Subtitles from the internet
 
-The subtitle menu has "Find online" (SubSource and SubDL). It needs an API key for these services. The released build
-has none, so this search is off.
+"Find online" in the subtitle menu searches [SubDL](https://subdl.com) and [subf2m](https://subf2m.co) for the film or
+episode that is open. The best match for your file comes first, and a subtitle that was made for another release is
+timed to the sound by itself. The file is saved next to the film.
+
+The search goes through a small Cloudflare Worker ([Source Code/worker](Source%20Code/worker)), which holds the SubDL
+key. It gets the title, year, season and episode read from the file name and the languages you chose. It keeps no
+logs, only a count per address (hashed, for one day) so that nobody uses up the shared limit. With "Offer subtitles
+found online" on in the settings, it also searches when you open a film without a subtitle in your language.
 
 ## Build from source
 

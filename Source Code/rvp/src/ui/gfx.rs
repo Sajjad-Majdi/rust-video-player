@@ -66,6 +66,8 @@ pub mod ic {
     pub const DOWNLOAD: char = '\u{E896}';
     pub const SYNC: char = '\u{E895}';
     pub const SWAP: char = '\u{E8CB}';
+    pub const GLOBE: char = '\u{E774}';
+    pub const DONE: char = '\u{E930}';
 }
 
 pub const W_REG: u16 = 400;
@@ -292,6 +294,13 @@ pub struct Tl {
     left: f32,
     /// Ink centre offset (icons only).
     ink: (f32, f32),
+}
+
+/// A laid-out subtitle line.
+pub struct SubLine {
+    lay: IDWriteTextLayout,
+    pub w: f32,
+    pub h: f32,
 }
 
 #[derive(Hash, PartialEq, Eq, Clone)]
@@ -566,6 +575,35 @@ impl Text {
             });
             self.layouts.insert(key, tl.clone());
             Some(tl)
+        }
+    }
+
+    /// One subtitle line, centred in `maxw`; a long one wraps. Vazirmatn for every script it has.
+    pub fn sub_line(&mut self, s: &str, italic: &[(u32, u32)], em: f32, maxw: f32) -> Option<SubLine> {
+        let (coll, fam) = match &self.vazir {
+            Some((c, f)) => (Some(c.clone()), f.as_ptr()),
+            None => (None, self.ui_family.as_ptr()),
+        };
+        unsafe {
+            let fmt = self
+                .dw
+                .CreateTextFormat(PCWSTR(fam), coll.as_ref(), DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, em, w!("en-us"))
+                .ok()?;
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, em * super::subs::LINE, em * super::subs::BASE);
+            let s = s.trim_end();
+            let ws: Vec<u16> = s.encode_utf16().collect();
+            let lay = self.dw.CreateTextLayout(&ws, &fmt, maxw, 4000.0).ok()?;
+            if is_rtl(s) {
+                let _ = lay.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
+            }
+            for &(start, len) in italic {
+                let _ = lay.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, DWRITE_TEXT_RANGE { startPosition: start, length: len });
+            }
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let _ = lay.GetMetrics(&mut m);
+            Some(SubLine { lay, w: m.width, h: m.height })
         }
     }
 
@@ -1204,6 +1242,11 @@ impl<'a> P<'a> {
 
     pub fn measure(&mut self, s: &str, size: f32, weight: u16) -> f32 {
         self.tx.measure(s, size, weight)
+    }
+
+    /// `x` is the left edge of the width the line was laid out for.
+    pub fn draw_sub_line(&self, t: &SubLine, x: f32, y: f32, c: C) {
+        unsafe { self.dc.DrawTextLayout(v2!(x, y), &t.lay, self.brush(c), D2D1_DRAW_TEXT_OPTIONS_NONE) };
     }
 
     pub fn draw(&self, t: &Tl, x: f32, y: f32, c: C) {

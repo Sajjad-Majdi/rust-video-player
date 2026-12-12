@@ -20,7 +20,7 @@ use crate::core::command::SubSlot;
 use crate::core::paths::{display_title, normalize_path_key};
 use crate::core::release::{parse_release, MatchKind};
 use crate::subs::keys::ProviderKeys;
-use crate::subs::providers::{normalize_iso_lang, normalize_langs, HitRecord};
+use crate::subs::providers::{normalize_iso_lang, normalize_langs, HitRecord, SearchOutcome};
 use crate::subs::sync::SyncError;
 
 pub const SUGGESTION_MIN_DURATION_SECS: f64 = 15.0 * 60.0;
@@ -40,6 +40,9 @@ pub enum SubsEvent {
         first_lang: String,
         hits: Vec<HitRecord>,
         notes: Vec<String>,
+        /// Languages that are still searched; empty in the last event of a search.
+        pending: Vec<String>,
+        done: bool,
     },
     SearchFailed {
         serial: u64,
@@ -48,7 +51,7 @@ pub enum SubsEvent {
     },
     DownloadDone {
         serial: u64,
-        index: usize,
+        key: String,
         slot: SubSlot,
         saved_path: PathBuf,
         needs_sync: bool,
@@ -106,10 +109,6 @@ impl SubsService {
         }
     }
 
-    pub fn keys_available(&self) -> bool {
-        self.keys.any()
-    }
-
     pub fn drain_events(&self) -> Vec<SubsEvent> {
         let mut guard = match self.events.lock() {
             Ok(g) => g,
@@ -164,9 +163,6 @@ impl SubsService {
         langs: &[String],
         quiet: bool,
     ) -> Result<(), String> {
-        if !self.keys.any() {
-            return Err("Online subtitles are not configured.".to_string());
-        }
         if let Some(prev) = self.search_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
@@ -187,19 +183,27 @@ impl SubsService {
         let _ = thread::Builder::new()
             .name("rvp-sub-search".into())
             .spawn(move || {
-                let res = providers::search_all(&video_rel, &norm_langs, &keys, &cancel);
+                let event = |o: SearchOutcome, done: bool| SubsEvent::SearchDone {
+                    serial,
+                    quiet,
+                    cache_key: cache_key.clone(),
+                    first_lang: first_lang.clone(),
+                    hits: o.hits,
+                    notes: o.notes,
+                    pending: o.pending,
+                    done,
+                };
+                let partial = |o: SearchOutcome| {
+                    if !quiet {
+                        push_and_notify(&events, hwnd_raw, notify_msg, event(o, false));
+                    }
+                };
+                let res = providers::search_all(&video_rel, &norm_langs, &keys, &cancel, &partial);
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
                 let ev = match res {
-                    Ok(outcome) => SubsEvent::SearchDone {
-                        serial,
-                        quiet,
-                        cache_key,
-                        first_lang,
-                        hits: outcome.hits,
-                        notes: outcome.notes,
-                    },
+                    Ok(outcome) => event(outcome, true),
                     Err(error) => SubsEvent::SearchFailed {
                         serial,
                         quiet,
@@ -257,7 +261,7 @@ impl SubsService {
                 let ev = match res {
                     Ok(saved_path) => SubsEvent::DownloadDone {
                         serial,
-                        index,
+                        key: hit.view.key.clone(),
                         slot,
                         saved_path,
                         needs_sync,
@@ -484,6 +488,7 @@ mod tests {
     fn picks_only_exact_or_same_quality_for_first_language() {
         let mk = |lang: &str, kind: MatchKind| HitRecord {
             view: HitView {
+                key: String::new(),
                 release: "r".into(),
                 lang: lang.into(),
                 match_kind: match kind {
@@ -499,6 +504,8 @@ mod tests {
             download_ref: "/a.zip".into(),
             match_kind: kind,
             score: 0.9,
+            auto: false,
+            alt: None,
         };
 
         let hits = vec![

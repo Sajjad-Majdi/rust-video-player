@@ -5,14 +5,18 @@
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\release.ps1 `
 #     -Repo rust-video-player -Tag v1.0.0 -WebsiteBase https://sajjad-majdi.ource--ode.workers.dev/dl `
-#     [-Build 2026121201] [-Notes @("Note 1", "Note 2")] [-OutDir DIR]
+#     [-Build 2026121201] [-Notes "Note 1|Note 2"] [-OutDir DIR] [-Live path\to\wintools.json]
+#
+# The engine (libmpv-2.dll) is uploaded only when it changed. Give the manifest that is live now as -Live: with the
+# same engine in it, its full setup stays the one for new users and only the small update is a new file to upload.
 param(
   [string]$Repo = "rust-video-player",
   [string]$Tag = "",
   [string]$WebsiteBase = "https://sajjad-majdi.ource--ode.workers.dev/dl",
   [string]$Build = "",
   [string[]]$Notes = @(),
-  [string]$OutDir = ""
+  [string]$OutDir = "",
+  [string]$Live = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -107,7 +111,9 @@ $engineHash = Get-Sha256Lower $dll
 
 $notesList = @()
 foreach ($n in $Notes) {
-  if (-not [string]::IsNullOrWhiteSpace($n)) { $notesList += $n }
+  foreach ($part in $n.Split('|')) {
+    if (-not [string]::IsNullOrWhiteSpace($part)) { $notesList += $part.Trim() }
+  }
 }
 
 $manifestObj = [ordered]@{
@@ -131,6 +137,16 @@ $manifestObj = [ordered]@{
       size   = $fullSize
       sha256 = $fullHash
     }
+  }
+}
+
+if ($Live) {
+  $old = (Get-Content -Raw -Encoding UTF8 $Live | ConvertFrom-Json).vp
+  if ($old.small.engine -eq $engineHash) {
+    $manifestObj.vp.full = [ordered]@{ urls = @($old.full.urls); size = $old.full.size; sha256 = $old.full.sha256 }
+    Write-Host "Engine unchanged: upload ONLY $smallName. The full setup stays $($old.full.urls[0])"
+  } else {
+    Write-Host "Engine CHANGED: upload both setups."
   }
 }
 

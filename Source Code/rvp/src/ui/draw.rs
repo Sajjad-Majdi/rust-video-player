@@ -7,6 +7,12 @@ use super::theme::{C, WHITE};
 use super::*;
 
 pub const SHEET_W: f32 = 360.0;
+
+/// Place of the side panel (settings, playlist): x, y, width, height.
+pub fn sheet_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let sw = if w < 720.0 { w - 24.0 } else { SHEET_W };
+    (w - 12.0 - sw, 44.0, sw, (h - 44.0 - 12.0).max(120.0))
+}
 pub(super) const TAB_H: f32 = 36.0;
 
 pub fn tw(map: &mut HashMap<Id, Tween>, id: Id, init: f32) -> &mut Tween {
@@ -96,6 +102,7 @@ impl S {
             self.seek_geom = None;
             self.vol_geom = None;
             self.draw_sheet_dim(p, c);
+            self.draw_subs(p, st, data, c);
         }
         self.sync_update(data, c.now);
         self.draw_tabs(p, st, data, c);
@@ -104,6 +111,7 @@ impl S {
         self.draw_feedback(p, st, c);
         self.draw_drag(p, st, c);
         self.draw_sheet(p, st, data, c);
+        self.draw_drawer(p, st, data, c);
         self.draw_tooltip(p, c);
         self.draw_focus(p, c);
     }
@@ -140,6 +148,10 @@ impl S {
         }
         if self.sub_tw.running(now) {
             c.wake_at(now + 0.033);
+        }
+        // The host hears of a step only on a tick, so ask for ticks until it has the last one.
+        if self.fit_tw.iter().zip(self.fit_sent).any(|(t, sent)| t.at(now) != sent || t.running(now)) {
+            c.wake_at(now + 0.005);
         }
         if let Some(t) = self.load_since {
             if now < t + 0.25 {
@@ -554,6 +566,12 @@ impl S {
             p.pop_alpha();
         }
 
+        // The settings darken the film, but not the text whose look is chosen there.
+        let dimmed = self.sheet_tw.get(c) > 0.002;
+        if !dimmed {
+            self.draw_subs(p, st, data, c);
+        }
+
         // Loading spinner (only after 250 ms).
         let want_spin = self.load_since.map(|t| now - t >= 0.25).unwrap_or(false);
         self.spin_tw.out(if want_spin { 1.0 } else { 0.0 }, now, 0.2);
@@ -615,6 +633,9 @@ impl S {
         }
 
         self.draw_sheet_dim(p, c);
+        if dimmed {
+            self.draw_subs(p, st, data, c);
+        }
         self.draw_bar(p, st, data, c, m);
     }
 
@@ -783,8 +804,8 @@ impl S {
         }
         let right_items = [
             (Id::ListBtn, 40.0, eq_w >= 560.0),
-            (Id::MoreBtn, 40.0, eq_w < 600.0),
-
+            (Id::MoreBtn, 40.0, eq_w < 640.0),
+            (Id::FitBtn, 40.0, eq_w >= 640.0),
             (Id::SpeedBtn, speed_w, eq_w >= 600.0),
             (Id::AvBtn, 40.0, true),
         ];
@@ -838,10 +859,10 @@ impl S {
         let cy = r.cy();
         p.push_alpha(v);
         match id {
-            Id::Prev | Id::Next | Id::Play | Id::AvBtn | Id::MoreBtn | Id::FullBtn | Id::ListBtn => {
+            Id::Prev | Id::Next | Id::Play | Id::AvBtn | Id::FitBtn | Id::MoreBtn | Id::FullBtn | Id::ListBtn => {
                 let open = match id {
                     Id::AvBtn => open_kind == Some(PopKind::Av),
-
+                    Id::FitBtn => open_kind == Some(PopKind::Fit),
                     Id::MoreBtn => open_kind == Some(PopKind::More),
                     Id::ListBtn => self.drawer_open(),
                     _ => false,
@@ -893,6 +914,22 @@ impl S {
                         }
                     }
 
+                    Id::FitBtn => {
+                        // Marked like the subtitle button while the picture is not shown the normal way.
+                        let on = self.fit_tw.iter().map(|t| t.get(c)).fold(0.0, f32::max);
+                        let col = ic_c.mix(pal.accent, on);
+                        // A screen, and the film on it as large as it is now.
+                        let w: [f32; 3] = [0, 1, 2].map(|i| self.fit_tw[i].get(c));
+                        let full = (w[0] + w[1]).min(1.0);
+                        let iw = 14.0 - 7.0 * w[2];
+                        let ih = 5.0 + 4.0 * full - 1.0 * w[2];
+                        p.stroke_rr(cx - 9.5, cy - 7.0, 19.0, 14.0, 3.5, col, 1.5);
+                        p.fill_rr(cx - iw * 0.5, cy - ih * 0.5, iw, ih, 1.5, col.a(0.9));
+                        if on > 0.01 {
+                            let lw = 16.0 * on;
+                            p.fill_rr(cx - lw * 0.5, r.y + 33.0, lw, 2.5, 1.25, pal.accent);
+                        }
+                    }
                     Id::ListBtn => super::lists::glyph_list(p, cx, cy, ic_c),
                     Id::MoreBtn => p.icon(ic::MORE, cx, cy, 18.0, ic_c),
                     Id::FullBtn => {
@@ -1129,7 +1166,7 @@ impl S {
         let now = c.now;
         let w = p.w;
         let ch = if st.has_media() { self.chrome_tw.get(c) } else { 1.0 };
-        if ch <= 0.01 && self.drawer.is_none() {
+        if ch <= 0.01 {
             return;
         }
         let live = ch > 0.3;
@@ -1184,15 +1221,6 @@ impl S {
             }
         }
 
-        p.pop();
-        p.pop_alpha();
-
-        // The open drawer carries the window buttons: they stay, and their own plate melts into its wall.
-        let o = self.draw_drawer(p, st, data, c);
-        let ch = ch.max(o);
-        let live = ch > 0.3;
-        p.push_alpha(ch);
-        p.push_move(0.0, -10.0 * (1.0 - ch));
         // Window tab: Pin, Settings, hairline, Minimize, Maximize/Restore, Close. An update adds one button on the left.
         let full = st.fullscreen;
         // Same buttons in full screen; there Maximize shows Restore and leaves full screen.
@@ -1202,15 +1230,13 @@ impl S {
         let wt = tw(&mut self.item_w, Id::TabBg, total);
         wt.out(total, now, 0.2);
         let tab_w = wt.get(c);
-        let tx = self.full_w - tab_w;
-        p.push_alpha(1.0 - o);
+        let tx = w - tab_w;
         p.glass_tab(tx, tab_w, TAB_H, 14.0, 1);
-        p.pop_alpha();
         if live {
             self.hit(R::new(tx, 0.0, tab_w, TAB_H), Id::TabBg, false);
         }
         // The fixed buttons never move; the plate grows to the left and uncovers the update button.
-        let mut x = self.full_w - fixed;
+        let mut x = w - fixed;
         let cy = TAB_H * 0.5;
         self.draw_update_button(p, data, c, R::new(x - updates::BTN_W, 0.0, updates::BTN_W, TAB_H), live);
         for (id, iw) in ITEMS {
@@ -1441,6 +1467,7 @@ impl S {
         if a <= 0.01 || !st.has_media() {
             return;
         }
+        let sound = matches!(self.drag.as_ref().map(|d| &d.kind), Some(DragKind::Audio(_)));
         if matches!(self.drag.as_ref().map(|d| &d.kind), Some(DragKind::Sub(_))) {
             return self.draw_drop_zones(p, c, a);
         }
@@ -1448,6 +1475,7 @@ impl S {
         let (w, h) = (p.w, p.h);
         let (kind, label) = match self.drag.as_ref().map(|d| &d.kind) {
             Some(DragKind::Bad) => (1, "Not a video"),
+            _ if sound => (0, "Drop to play this sound with the film"),
             _ => (0, "Drop to play"),
         };
         let col = if kind == 1 { pal.danger } else { pal.accent };
@@ -1483,7 +1511,7 @@ impl S {
         let cx = self.tip_x.get(c);
         let ay = self.tip_y.get(c);
         let below = self.tip_below;
-        let x = (cx - bw * 0.5).clamp(6.0, (self.full_w - 6.0 - bw).max(6.0));
+        let x = (cx - bw * 0.5).clamp(6.0, (p.w - 6.0 - bw).max(6.0));
         let y = if below { ay + 8.0 } else { ay - 8.0 - bh };
         p.push_alpha(a);
         p.push_move(0.0, if below { -4.0 } else { 4.0 } * (1.0 - a));

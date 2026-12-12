@@ -29,6 +29,7 @@ use crate::engine::ffi::*;
 
 const PCM_RATE: u32 = 8000;
 const MIN_CONFIDENCE: f32 = 0.35;
+const IN_TIME_S: f64 = 0.3;
 const PROP_SYNC_TIME_POS: u64 = 1;
 const PROP_SYNC_DURATION: u64 = 2;
 
@@ -172,6 +173,11 @@ pub fn run_auto_sync(
         return Err(SyncError::Failed(
             "Could not match this subtitle to the audio.".to_string(),
         ));
+    }
+
+    // A few tenths are the habit of whoever timed it (and of this measurement), not a mistake: leave the file alone.
+    if res.splits == 0 && res.fps_ratio == 1.0 && res.shift.abs() < IN_TIME_S && !bak_path.is_file() {
+        return Ok(SyncDone { summary: "Already in time".into(), shift: 0.0, fps_ratio: 1.0, splits: 0, confidence: res.confidence });
     }
 
     // Back up the original bytes once (never overwrite an existing backup).

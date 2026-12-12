@@ -130,7 +130,7 @@ impl S {
         let cw = CARD_W.min(p.w - 24.0);
         let nh = if notes.is_empty() { 0.0 } else { notes.len() as f32 * 21.0 + 10.0 };
         let chh = 66.0 + nh + 46.0;
-        let (x, y) = (self.full_w - 12.0 - cw, TAB_H + 8.0);
+        let (x, y) = (self.w - 12.0 - cw, TAB_H + 8.0);
         p.push_alpha(a);
         p.push_move(0.0, -10.0 * (1.0 - a));
         p.push_scale(0.96 + 0.04 * a, (x + cw - 100.0).max(x), y);

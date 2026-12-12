@@ -16,6 +16,9 @@ pub struct AudioTrack {
     pub codec: Option<String>,
     pub channels: Option<u32>,
     pub selected: bool,
+    /// Sound from its own file next to the video.
+    #[serde(default)]
+    pub external_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +33,19 @@ pub struct SubtitleTrack {
     /// Shown at the top (mpv's secondary subtitle).
     #[serde(default)]
     pub selected_top: bool,
+    #[serde(default)]
+    pub codec: Option<String>,
+}
+
+impl SubtitleTrack {
+    /// Text without a look of its own (srt, vtt ...): the player draws it. Pictures (PGS, VobSub) and styled ASS are
+    /// drawn by the engine; at the top ASS is shown as plain text too.
+    pub fn plain_text(&self, top: bool) -> bool {
+        match self.codec.as_deref().unwrap_or("") {
+            "ass" | "ssa" => top,
+            c => !(c.starts_with("hdmv") || c.starts_with("dvd") || c.starts_with("dvb") || c.starts_with("xsub") || c.contains("pgs")),
+        }
+    }
 }
 
 /// Complete read-only snapshot rendered by the UI layer and returned by the test pipe.
@@ -191,8 +207,7 @@ mod tests {
                 external: true,
                 external_path: Some("movie.fa.srt".into()),
                 selected: false,
-                selected_top: false,
-            },
+                selected_top: false, codec: None },
             SubtitleTrack {
                 id: 2,
                 title: "English".into(),
@@ -200,8 +215,7 @@ mod tests {
                 external: false,
                 external_path: None,
                 selected: false,
-                selected_top: false,
-            },
+                selected_top: false, codec: None },
         ];
 
         // Off -> track 1
@@ -227,16 +241,14 @@ mod tests {
                 lang: Some("en".into()),
                 codec: Some("aac".into()),
                 channels: Some(2),
-                selected: true,
-            },
+                selected: true, external_path: None },
             AudioTrack {
                 id: 2,
                 title: "Persian Dub".into(),
                 lang: Some("fa".into()),
                 codec: Some("ac3".into()),
                 channels: Some(6),
-                selected: false,
-            },
+                selected: false, external_path: None },
         ];
         assert_eq!(st.next_audio_cycle_target(), Some(2));
         st.audio_tracks[0].selected = false;

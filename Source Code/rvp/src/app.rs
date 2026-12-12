@@ -14,11 +14,11 @@ use rust_video_player::core::command::{clamp_speed, clamp_volume};
 use rust_video_player::core::keymap::Modifiers;
 use rust_video_player::core::paths::{
     data_dir, display_title, is_video_path, normalize_path_key, prune_cache_dir, shader_cache_dir, subtitle_cache_dir, write_atomic,
-    SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS,
+    AUDIO_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS,
 };
 use rust_video_player::core::playlist::natural_cmp_ci;
 use rust_video_player::core::subtitles::{
-    detect_language_from_filename, discover_external_subtitles, prepare_utf8_subtitle_file,
+    choose_external_sub, detect_language_from_filename, discover_external_audio, discover_external_subtitles, prepare_utf8_subtitle_file,
     DiscoveredSubtitle, PreparedSubtitle,
 };
 use rust_video_player::{
@@ -89,7 +89,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::engine::ffi::{LoadError, MpvApi};
-use crate::engine::{EngineError, EngineEvent, MpvEngine};
+use crate::engine::{EngineError, EngineEvent, MpvEngine, VideoFit};
 use crate::pipe::{PipeCommand, PipeServer};
 use crate::registry;
 use crate::subs::providers::{normalize_iso_lang, normalize_langs};
@@ -179,6 +179,7 @@ struct ScanResult {
     opened_path: PathBuf,
     entries: Vec<PathBuf>,
     subtitles: Vec<(DiscoveredSubtitle, PreparedSubtitle)>,
+    audio: Vec<(PathBuf, Option<String>)>,
 }
 
 struct App {
@@ -234,8 +235,6 @@ struct App {
     mouse_tracking_nc: bool,
     pressed_nc_button: Option<u32>,
     last_paint: PaintResult,
-    /// Pixels the playlist drawer takes from the video on the right.
-    drawer_px: i32,
     dirty: bool,
     wake_timer_armed: bool,
     sleep_inhibited: bool,
@@ -244,6 +243,13 @@ struct App {
     scan_queue: Arc<Mutex<VecDeque<ScanResult>>>,
     /// External subtitles found by the scan that mpv did not accept yet (it was between two files).
     pending_subs: Vec<(DiscoveredSubtitle, PreparedSubtitle)>,
+    pending_audio: Vec<(PathBuf, Option<String>)>,
+    /// Online results of this film that are on the disk already.
+    downloaded: std::collections::HashMap<String, PathBuf>,
+    /// Lines the UI draws: bottom, top.
+    sub_text: [String; 2],
+    /// Fill, stretch, original: 0..1, the rest is "fit".
+    fit: [f32; 3],
     modal_depth: u32,
     settings_dirty: bool,
     pending_commands: VecDeque<Command>,
@@ -336,6 +342,7 @@ impl App {
             online: &self.online,
             playlist: &self.playlist_titles_cache,
             update: &self.update_view,
+            sub_text: &self.sub_text,
         }
     }
 
@@ -361,6 +368,7 @@ impl App {
             online: &self.online,
             playlist: &self.playlist_titles_cache,
             update: &self.update_view,
+            sub_text: &self.sub_text,
         };
         let cmds = self.ui.event(ev, &self.state, &data, now);
         let count = cmds.len();
@@ -427,11 +435,6 @@ impl App {
         if let Ok(paint_res) = res {
             let prev_hide = self.last_paint.hide_cursor;
             self.last_paint = paint_res;
-            let taken = (paint_res.drawer * self.dpi() / 96.0).round() as i32;
-            if taken != self.drawer_px {
-                self.drawer_px = taken;
-                self.sync_video_margin();
-            }
             if prev_hide != paint_res.hide_cursor {
                 self.sync_cursor_visibility();
             }
@@ -591,6 +594,8 @@ impl App {
         from_after_update: bool,
     ) {
         self.pending_subs.clear();
+        self.pending_audio.clear();
+        self.sub_text = Default::default();
         // Support dropping or passing a folder: open its first video (saved order if any, else natural).
         let path = if input_path.is_dir() {
             let saved = self.playlist_orders.get_order(&input_path);
@@ -685,6 +690,7 @@ impl App {
             .spawn(move || {
                 let entries = FolderPlaylist::scan_folder_entries(&scan_path);
                 let discovered = discover_external_subtitles(&scan_path);
+                let audio = discover_external_audio(&scan_path);
                 let mut prepared = Vec::with_capacity(discovered.len());
                 for sub in discovered {
                     if let Ok(prep) = prepare_utf8_subtitle_file(&sub.path, &cache_dir) {
@@ -701,6 +707,7 @@ impl App {
                         opened_path: scan_path,
                         entries,
                         subtitles: prepared,
+                        audio,
                     });
                 }
                 unsafe {
@@ -716,6 +723,8 @@ impl App {
 
     fn close_video(&mut self) {
         self.pending_subs.clear();
+        self.pending_audio.clear();
+        self.sub_text = Default::default();
         self.save_current_resume(true);
         if let Some(ref mut engine) = self.engine {
             engine.stop();
@@ -809,6 +818,7 @@ impl App {
                 .map(|(d, _)| d.language.clone())
                 .collect();
             self.pending_subs = res.subtitles;
+            self.pending_audio = res.audio;
             self.flush_pending_subs();
             self.scan_done_for_open = true;
             self.maybe_start_quiet_suggestion();
@@ -819,21 +829,33 @@ impl App {
         }
     }
 
-    /// Add the scanned external subtitles. `sub-add` fails while mpv is between two files (after
-    /// `loadfile replace`), so failures stay pending and are retried on StartFile / FileLoaded.
+    /// Add the scanned subtitle and sound files. Only once the film is open: before that mpv may refuse a part of
+    /// them, and which subtitle the film itself would show is not known yet.
     fn flush_pending_subs(&mut self) {
+        if !self.file_loaded_for_open {
+            return;
+        }
+        let audio = std::mem::take(&mut self.pending_audio);
+        if let Some(engine) = self.engine.as_mut() {
+            for (path, lang) in audio {
+                let title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if engine.add_external_audio(&path, &title, lang.as_deref(), false).is_err() {
+                    self.pending_audio.push((path, lang));
+                }
+            }
+        }
         if self.pending_subs.is_empty() {
             return;
         }
         let pref = self.settings_store.get().preferred_sub_langs.clone();
-        let best = choose_preferred_external_sub(&self.pending_subs, &pref)
+        let shown = self.engine.as_mut().and_then(|e| e.shown_sub_lang());
+        let best = choose_external_sub(self.pending_subs.iter().map(|(d, _)| d), &pref, shown.as_ref().map(|l| l.as_deref()))
             .map(|i| self.pending_subs[i].1.load_path.clone());
-        let has_selected = self.state.selected_subtitle().is_some();
         let subs = std::mem::take(&mut self.pending_subs);
         let mut failed = Vec::new();
         if let Some(engine) = self.engine.as_mut() {
             for (disc, prep) in subs {
-                let select = !has_selected && best.as_deref() == Some(prep.load_path.as_path());
+                let select = best.as_deref() == Some(prep.load_path.as_path());
                 if engine
                     .add_external_subtitle(&prep.load_path, &prep.original_path, Some(&disc.title), disc.language.as_deref(), select)
                     .is_err()
@@ -867,6 +889,30 @@ impl App {
             }
         }
         self.notify_state_changed();
+    }
+
+    fn add_audio_file(&mut self, path: PathBuf) -> Result<(), String> {
+        let key = normalize_path_key(&path);
+        let have = self.state.audio_tracks.iter().find(|t| t.external_path.as_deref().is_some_and(|p| normalize_path_key(Path::new(p)) == key)).map(|t| t.id);
+        let Some(engine) = self.engine.as_mut() else { return Err("No engine.".into()) };
+        let res = match have {
+            Some(id) => {
+                engine.select_audio(id);
+                Ok(())
+            }
+            None => {
+                let video_stem = self.current_file.as_deref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("");
+                let lang = detect_language_from_filename(path.file_stem().and_then(|s| s.to_str()).unwrap_or(""), video_stem);
+                let title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                engine.add_external_audio(&path, &title, lang.as_deref(), true)
+            }
+        };
+        if res.is_err() {
+            self.state.error = Some("Could not play this sound file.".to_string());
+        }
+        self.poll_engine();
+        self.notify_state_changed();
+        res
     }
 
     fn add_sub_file_in(&mut self, slot: SubSlot, path: PathBuf) -> Result<(), String> {
@@ -1027,11 +1073,11 @@ impl App {
     }
 
     fn reset_online_for_open(&mut self) {
+        self.downloaded.clear();
         self.subs.cancel_all();
         self.subs.clear_active_hits();
         self.online = OnlineSubs {
             for_serial: self.open_serial,
-            unavailable: !self.subs.keys_available(),
             ..OnlineSubs::default()
         };
     }
@@ -1040,13 +1086,6 @@ impl App {
         let Some(video_path) = self.current_file.clone() else {
             return;
         };
-        if !self.subs.keys_available() {
-            self.online.unavailable = true;
-            if !quiet {
-                self.notify_state_changed();
-            }
-            return;
-        }
         let langs = normalize_langs(&self.settings_store.get().preferred_sub_langs);
         if !quiet {
             self.manual_search_started_for_open = true;
@@ -1057,6 +1096,7 @@ impl App {
             self.online.for_serial = self.open_serial;
             self.online.hits = cached.hits.iter().map(|h| h.view.clone()).collect();
             self.online.notes = if quiet { Vec::new() } else { cached.notes };
+            self.online.pending.clear();
             self.online.search = SearchState::Done;
             self.online.downloading = None;
             if quiet {
@@ -1070,6 +1110,7 @@ impl App {
         if !quiet {
             self.online.for_serial = self.open_serial;
             self.online.search = SearchState::Searching;
+            self.online.pending = langs.clone();
             self.online.hits.clear();
             self.online.notes.clear();
             self.online.loaded.clear();
@@ -1094,6 +1135,12 @@ impl App {
             return;
         };
         if self.online.for_serial != self.open_serial {
+            return;
+        }
+        // Here already: show it again, do not write a second file.
+        let have = self.online.hits.get(index).and_then(|h| self.downloaded.get(&h.key)).filter(|p| p.is_file()).cloned();
+        if let Some(path) = have {
+            let _ = self.add_sub_file_in(slot, path);
             return;
         }
         self.online.downloading = Some(index);
@@ -1143,7 +1190,12 @@ impl App {
             },
         };
 
-        let audio_id = self.state.selected_audio().map(|a| a.id);
+        // Sound from its own file is read from that file.
+        let audio = self.state.selected_audio();
+        let (video_path, audio_id) = match audio.and_then(|a| a.external_path.clone()) {
+            Some(p) => (PathBuf::from(p), None),
+            None => (video_path, audio.map(|a| a.id)),
+        };
         let duration = self.state.duration;
         self.online.sync = SyncState::Running {
             fraction: 0.0,
@@ -1206,6 +1258,7 @@ impl App {
         if let Some(ref mut eng) = self.engine {
             eng.apply_settings(&saved);
         }
+        self.sync_sub_margin();
         self.online.loaded.clear();
         self.online.suggestion = None;
         if self.current_file.is_some() {
@@ -1226,7 +1279,7 @@ impl App {
         }
         self.suggestion_checked_for_open = true;
 
-        if !self.settings_store.get().suggest_online_subs || !self.subs.keys_available() {
+        if !self.settings_store.get().suggest_online_subs {
             return;
         }
         let Some(ref video_path) = self.current_file else {
@@ -1279,25 +1332,29 @@ impl App {
                     first_lang,
                     hits,
                     notes,
+                    pending,
+                    done,
                 } => {
-                    self.subs.put_cache(
-                        cache_key,
-                        CachedSearch {
-                            hits: hits.clone(),
-                            notes: notes.clone(),
-                        },
-                    );
+                    if done {
+                        self.subs.put_cache(cache_key, CachedSearch { hits: hits.clone(), notes: notes.clone() });
+                    }
                     if serial != self.open_serial {
                         continue;
                     }
                     if quiet && self.manual_search_started_for_open {
                         continue;
                     }
+                    // Better results push others down: marks follow their result.
+                    let place = |i: &usize| self.online.hits.get(*i).and_then(|o| hits.iter().position(|h| h.view.key == o.key));
+                    let downloading = self.online.downloading.as_ref().and_then(place);
+                    let loaded = self.online.loaded.iter().filter_map(place).collect();
+                    self.online.downloading = downloading;
+                    self.online.loaded = loaded;
                     self.online.for_serial = serial;
                     self.online.hits = hits.iter().map(|h| h.view.clone()).collect();
                     self.online.notes = if quiet { Vec::new() } else { notes };
-                    self.online.search = SearchState::Done;
-                    self.online.downloading = None;
+                    self.online.pending = pending;
+                    self.online.search = if done { SearchState::Done } else { SearchState::Searching };
                     if quiet {
                         self.online.suggestion = pick_suggestion_index(&hits, &first_lang);
                     }
@@ -1313,12 +1370,13 @@ impl App {
                         continue;
                     }
                     self.online.for_serial = serial;
+                    self.online.pending.clear();
                     self.online.search = SearchState::Failed(error);
                     changed = true;
                 }
                 SubsEvent::DownloadDone {
                     serial,
-                    index,
+                    key,
                     slot,
                     saved_path,
                     needs_sync,
@@ -1327,9 +1385,10 @@ impl App {
                         continue;
                     }
                     self.online.downloading = None;
-                    if !self.online.loaded.contains(&index) {
+                    if let Some(index) = self.online.hits.iter().position(|h| h.key == key).filter(|i| !self.online.loaded.contains(i)) {
                         self.online.loaded.push(index);
                     }
+                    self.downloaded.insert(key, saved_path.clone());
                     let _ = self.add_sub_file_in(slot, saved_path.clone());
                     if needs_sync {
                         self.start_auto_sync(slot, Some(saved_path));
@@ -1646,7 +1705,7 @@ impl App {
             "loaded": self.online.loaded,
             "suggestion": self.online.suggestion,
             "notes": self.online.notes,
-            "unavailable": self.online.unavailable,
+            "pending": self.online.pending,
         })
         .to_string()
     }
@@ -1664,7 +1723,6 @@ impl App {
         let mut trigger_auto_next = false;
         let mut trigger_ready_update = false;
         let mut fit_video_size: Option<(u32, u32)> = None;
-        let mut size_changed = false;
 
         let mut retry_subs = false;
         let mut pos_changed = false;
@@ -1807,9 +1865,16 @@ impl App {
                     self.state.subtitle_tracks = subtitles;
                     changed = true;
                 }
+                EngineEvent::SubText { slot, text } => {
+                    let cur = &mut self.sub_text[slot as usize];
+                    if *cur != text {
+                        *cur = text;
+                        changed = true;
+                    }
+                }
                 EngineEvent::VideoSize(sz) => {
                     self.state.video_size = sz;
-                    size_changed = true;
+                    self.sync_video_fit();
                     if self.pending_fit_to_video {
                         if let Some(v) = sz {
                             if v.width > 0 && v.height > 0 {
@@ -1839,9 +1904,6 @@ impl App {
         }
         self.maybe_start_quiet_suggestion();
 
-        if size_changed && self.drawer_px > 0 {
-            self.sync_sub_margin();
-        }
         if let Some((vw, vh)) = fit_video_size {
             self.fit_window_to_video(vw, vh);
         }
@@ -2120,7 +2182,7 @@ impl App {
         ) {
             Ok(eng) => {
                 self.engine = Some(eng);
-                self.sync_video_margin();
+                self.sync_sub_margin();
                 self.state.engine_ready = true;
                 self.state.error = None;
                 if let Some(pending) = self.current_file.clone() {
@@ -2204,30 +2266,19 @@ impl App {
         self.save_settings_now();
     }
 
-    /// The video fills the client area left of the playlist drawer.
-    /// The drawer takes its strip from the picture, not from the window: mpv keeps its swap chain,
-    /// so the slide costs one redraw per frame instead of one resize.
-    fn sync_video_margin(&mut self) {
-        let mut rc = RECT::default();
-        if unsafe { GetClientRect(self.hwnd, &mut rc) }.is_err() || rc.right <= 0 {
-            return;
+    fn sync_video_fit(&mut self) {
+        let window = self.ui_host.as_ref().map(|u| u.size_px()).unwrap_or((1280, 720));
+        if let (Some(engine), Some(v)) = (self.engine.as_mut(), self.state.video_size) {
+            engine.set_video_fit(VideoFit::new(self.fit, window, (v.width, v.height)));
         }
-        if let Some(ref mut engine) = self.engine {
-            engine.set_video_right_margin(self.drawer_px as f64 / rc.right as f64);
-        }
-        self.sync_sub_margin();
     }
 
-    /// Subtitles stay above the control bar. Beside the drawer they count from the edge of the picture,
-    /// so the black bar under the picture is taken off.
+    /// Subtitles drawn by the engine stay above the control bar, and keep the distance from the settings.
     fn sync_sub_margin(&mut self) {
-        let (w, h) = self.ui_host.as_ref().map(|u| u.size_px()).unwrap_or((1280, 720));
-        let gap = match self.state.video_size {
-            Some(v) if self.drawer_px > 0 => black_bar_below(w, h, self.drawer_px.max(0) as u32, v.width, v.height),
-            _ => 0,
-        };
+        let h = self.ui_host.as_ref().map(|u| u.size_px().1).unwrap_or(720);
+        let distance = (self.settings_store.get().subtitle_distance * h as f32 / 100.0) as u32;
         if let Some(ref mut engine) = self.engine {
-            engine.set_sub_margin(self.state.sub_margin_px.saturating_sub(gap), h);
+            engine.set_sub_margin(self.state.sub_margin_px.max(distance), h);
         }
     }
 
@@ -2253,7 +2304,8 @@ impl App {
             }
         }
         if !same {
-            self.sync_video_margin();
+            self.sync_sub_margin();
+            self.sync_video_fit();
         }
 
         if !self.state.fullscreen && unsafe { !IsZoomed(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() } {
@@ -2393,6 +2445,17 @@ impl App {
                 self.execute_command_inner(Command::SetSubDelayIn { slot, seconds });
                 r#"{"ok":true}"#.to_string()
             }
+            PipeCommand::AudioAdd(path) => match self.add_audio_file(path) {
+                Ok(()) => r#"{"ok":true}"#.to_string(),
+                Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
+            },
+            PipeCommand::Fit(i) => {
+                let mut s = self.settings_store.get().clone();
+                s.video_fit = rust_video_player::core::settings::VIDEO_FITS[i.min(3)].to_string();
+                self.execute_command_inner(Command::UpdateSettings { settings: s });
+                r#"{"ok":true}"#.to_string()
+            }
+            PipeCommand::SubText => serde_json::json!({"bottom": self.sub_text[0], "top": self.sub_text[1]}).to_string(),
             PipeCommand::Audio(id) => {
                 self.execute_command_inner(Command::SelectAudio { id });
                 r#"{"ok":true}"#.to_string()
@@ -2486,8 +2549,8 @@ impl App {
                 }
                 serde_json::json!({ "ok": true, "fullscreen": self.state.fullscreen }).to_string()
             }
-            PipeCommand::Shot(path) => match self.engine.as_mut() {
-                Some(eng) => match eng.screenshot(&path) {
+            PipeCommand::Shot { path, window } => match self.engine.as_mut() {
+                Some(eng) => match eng.screenshot(&path, window) {
                     Ok(()) => serde_json::json!({
                         "ok": true,
                         "path": path.to_string_lossy()
@@ -2757,6 +2820,9 @@ impl App {
             Command::AddSubFileIn { slot, path } => {
                 let _ = self.add_sub_file_in(slot, path);
             }
+            Command::AddAudioFile { path } => {
+                let _ = self.add_audio_file(path);
+            }
             Command::SwapSubs => {
                 self.swap_subs();
             }
@@ -2809,6 +2875,10 @@ impl App {
                 self.rebuild_playlist_titles();
                 self.sync_playlist_state();
                 self.notify_state_changed();
+            }
+            Command::SetVideoFit { fill, stretch, original } => {
+                self.fit = [fill, stretch, original];
+                self.sync_video_fit();
             }
             Command::SetSubMargin { margin_px } => {
                 if self.state.sub_margin_px != margin_px {
@@ -2908,7 +2978,7 @@ impl App {
             }
             Command::Screenshot { path } => {
                 if let Some(ref mut eng) = self.engine {
-                    let _ = eng.screenshot(&path);
+                    let _ = eng.screenshot(&path, false);
                 }
             }
             Command::ClearError => {
@@ -2950,6 +3020,7 @@ impl App {
             Command::OpenDialog
             | Command::AddSubDialog
             | Command::AddSubDialogIn { .. }
+            | Command::AddAudioDialog
             | Command::ChangeFolder
             | Command::WindowStartDrag => {}
         }
@@ -2967,6 +3038,7 @@ impl App {
         if let Some(ref mut eng) = self.engine {
             eng.apply_settings(&saved);
         }
+        self.sync_sub_margin();
         self.notify_state_changed();
     }
 }
@@ -3127,7 +3199,6 @@ pub fn run(
     let pipe = PipeServer::start_from_env(hwnd, WM_APP_PIPE_REQ);
     let subs = SubsService::new(hwnd, WM_APP_SUBS_EVENT, data_root.clone());
     let online = OnlineSubs {
-        unavailable: !subs.keys_available(),
         ..OnlineSubs::default()
     };
     let update = UpdateService::new(hwnd, WM_APP_UPDATE_EVENT, data_root.clone());
@@ -3179,13 +3250,16 @@ pub fn run(
         mouse_tracking_nc: false,
         pressed_nc_button: None,
         last_paint: PaintResult::default(),
-        drawer_px: 0,
         dirty: true,
         wake_timer_armed: false,
         sleep_inhibited: false,
         quit_requested: false,
         scan_queue: Arc::new(Mutex::new(VecDeque::new())),
         pending_subs: Vec::new(),
+        pending_audio: Vec::new(),
+        downloaded: Default::default(),
+        sub_text: Default::default(),
+        fit: [0.0; 3],
         modal_depth: 0,
         settings_dirty: false,
         pending_commands: VecDeque::new(),
@@ -3342,7 +3416,7 @@ fn drain_pending_commands(app_ptr: *const RefCell<App>) {
                 };
                 if !hidden {
                     if let Some(chosen) =
-                        show_file_open_dialog(hwnd, initial_dir.as_deref(), false)
+                        show_file_open_dialog(hwnd, initial_dir.as_deref(), ("Video Files", VIDEO_EXTENSIONS))
                     {
                         unsafe { (*app_ptr).borrow_mut() }.open_file(chosen);
                     }
@@ -3379,9 +3453,21 @@ fn drain_pending_commands(app_ptr: *const RefCell<App>) {
                     (app.hwnd, app.hidden, dir)
                 };
                 if !hidden {
-                    if let Some(chosen) = show_file_open_dialog(hwnd, initial_dir.as_deref(), true)
+                    if let Some(chosen) = show_file_open_dialog(hwnd, initial_dir.as_deref(), ("Subtitle Files", SUBTITLE_EXTENSIONS))
                     {
                         let _ = unsafe { (*app_ptr).borrow_mut() }.add_sub_file_in(slot, chosen);
+                    }
+                }
+            }
+            Command::AddAudioDialog => {
+                let (hwnd, hidden, dir) = {
+                    let app = unsafe { (*app_ptr).borrow() };
+                    let dir = app.current_file.as_ref().and_then(|p| p.parent()).map(|p| p.to_string_lossy().into_owned());
+                    (app.hwnd, app.hidden, dir)
+                };
+                if !hidden {
+                    if let Some(chosen) = show_file_open_dialog(hwnd, dir.as_deref(), ("Sound Files", AUDIO_EXTENSIONS)) {
+                        let _ = unsafe { (*app_ptr).borrow_mut() }.add_audio_file(chosen);
                     }
                 }
             }
@@ -4245,13 +4331,6 @@ fn read_reduced_motion() -> bool {
     res.is_ok() && enabled == 0
 }
 
-/// Height of the black bar under a picture that shares the window with the drawer.
-fn black_bar_below(win_w: u32, win_h: u32, drawer: u32, video_w: u32, video_h: u32) -> u32 {
-    let room = win_w.saturating_sub(drawer) as u64;
-    let shown = (room * video_h as u64 / (video_w as u64).max(1)).min(win_h as u64) as u32;
-    (win_h - shown) / 2
-}
-
 fn monitor_work_rect_for_hwnd(hwnd: HWND) -> RECT {
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
@@ -4497,26 +4576,13 @@ fn shell_execute_open(file: &str, params: Option<&str>) {
 fn show_file_open_dialog(
     hwnd: HWND,
     initial_folder: Option<&str>,
-    subtitles_only: bool,
+    kind: (&str, &[&str]),
 ) -> Option<PathBuf> {
     let dialog: IFileOpenDialog =
         unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()? };
 
-    let (filter_name, filter_spec) = if subtitles_only {
-        let pat = SUBTITLE_EXTENSIONS
-            .iter()
-            .map(|e| format!("*.{e}"))
-            .collect::<Vec<_>>()
-            .join(";");
-        ("Subtitle Files", pat)
-    } else {
-        let pat = VIDEO_EXTENSIONS
-            .iter()
-            .map(|e| format!("*.{e}"))
-            .collect::<Vec<_>>()
-            .join(";");
-        ("Video Files", pat)
-    };
+    let (filter_name, extensions) = kind;
+    let filter_spec = extensions.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";");
 
     let name1 = to_wide_null(filter_name);
     let spec1 = to_wide_null(&filter_spec);
@@ -4584,25 +4650,6 @@ fn first_video_in_dir(dir: &Path, saved_order: Option<&[String]>) -> Option<Path
         natural_cmp_ci(an, bn)
     });
     videos.into_iter().next()
-}
-
-fn choose_preferred_external_sub(
-    subs: &[(DiscoveredSubtitle, PreparedSubtitle)],
-    preferred_langs: &[String],
-) -> Option<usize> {
-    for pref in preferred_langs {
-        if let Some(idx) = subs.iter().position(|(d, _)| {
-            d.language
-                .as_deref()
-                .map(|l| l.eq_ignore_ascii_case(pref))
-                .unwrap_or(false)
-        }) {
-            return Some(idx);
-        }
-    }
-    subs.iter()
-        .position(|(d, _)| d.is_exact_match)
-        .or_else(|| if subs.is_empty() { None } else { Some(0) })
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -4937,18 +4984,5 @@ unsafe fn release_stg_medium(stg: *mut StgMedium) {
         type FnRelease = unsafe extern "system" fn(*mut StgMedium);
         let func: FnRelease = std::mem::transmute_copy(&fp);
         func(stg);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::black_bar_below;
-
-    #[test]
-    fn black_bar_beside_the_drawer() {
-        assert_eq!(black_bar_below(1280, 720, 344, 1920, 1080), 97);
-        assert_eq!(black_bar_below(1280, 720, 0, 1920, 1080), 0);
-        assert_eq!(black_bar_below(1280, 720, 344, 1080, 1920), 0);
-        assert_eq!(black_bar_below(100, 720, 344, 0, 0), 360);
     }
 }

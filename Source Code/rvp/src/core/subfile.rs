@@ -5,6 +5,8 @@
 pub struct Cue {
     pub start: f64,
     pub end: f64,
+    /// Somebody talks in it: not only a sound ("[door opens]") or a song line.
+    pub spoken: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -99,7 +101,8 @@ pub fn parse_sub(bytes: &[u8]) -> Result<SubFile, String> {
     let mut pos = 0;
     while pos < f.body.len() {
         let end = f.body[pos..].iter().position(|b| *b == b'\n').map(|i| pos + i).unwrap_or(f.body.len());
-        if let Some((cue, spans)) = line_times(&f.body[pos..end], style) {
+        if let Some((mut cue, spans)) = line_times(&f.body[pos..end], style) {
+            cue.spoken = is_spoken(cue_text(&f.body, pos, end, style));
             f.cues.push(cue);
             f.spans.push(spans.map(|(a, b)| (pos + a, pos + b)));
         }
@@ -109,6 +112,54 @@ pub fn parse_sub(bytes: &[u8]) -> Result<SubFile, String> {
         return Err("This subtitle file has no timed lines.".into());
     }
     Ok(f)
+}
+
+/// The text of the cue whose time line is `body[pos..end]`.
+fn cue_text(body: &[u8], pos: usize, end: usize, style: Style) -> &[u8] {
+    if style == Style::Ass {
+        let mut commas = 0;
+        let at = body[pos..end].iter().position(|b| {
+            commas += (*b == b',') as u8;
+            commas == 9
+        });
+        return at.map(|i| &body[pos + i + 1..end]).unwrap_or(&[]);
+    }
+    let start = (end + 1).min(body.len());
+    // Up to the first empty line.
+    let mut p = start;
+    while p < body.len() {
+        let e = body[p..].iter().position(|b| *b == b'\n').map(|i| p + i).unwrap_or(body.len());
+        if body[p..e].iter().all(|b| b.is_ascii_whitespace()) {
+            break;
+        }
+        p = e + 1;
+    }
+    &body[start..p.min(body.len())]
+}
+
+/// False for sounds in brackets and for song lines. Works on any 8-bit text.
+fn is_spoken(text: &[u8]) -> bool {
+    if text.windows(3).any(|w| w == "\u{266A}".as_bytes() || w == "\u{266B}".as_bytes()) {
+        return false;
+    }
+    let mut close = 0u8;
+    for &b in text {
+        if close != 0 {
+            if b == close {
+                close = 0;
+            }
+            continue;
+        }
+        match b {
+            b'<' => close = b'>',
+            b'{' => close = b'}',
+            b'[' => close = b']',
+            b'(' => close = b')',
+            _ if b.is_ascii_alphanumeric() || b >= 0x80 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn line_times(l: &[u8], style: Style) -> Option<(Cue, [(usize, usize); 2])> {
@@ -127,7 +178,7 @@ fn line_times(l: &[u8], style: Style) -> Option<(Cue, [(usize, usize); 2])> {
     }
     let (s, sl) = stamp(&l[a..])?;
     let (e, el) = stamp(&l[b..])?;
-    Some((Cue { start: s, end: e }, [(a, a + sl), (b, b + el)]))
+    Some((Cue { start: s, end: e, spoken: true }, [(a, a + sl), (b, b + el)]))
 }
 
 impl SubFile {
@@ -194,6 +245,17 @@ mod tests {
         assert_eq!(shift(a, 2.25), b.to_vec());
         assert_eq!(shift(a, 0.0), a.to_vec());
         assert!(shift(a, -5.0).starts_with(b"1\r\n00:00:00,000 --> 00:00:00,000"));
+    }
+
+    #[test]
+    fn knows_lines_that_nobody_says() {
+        let t = "1\n00:00:01,000 --> 00:00:02,000\n<i>[door opens]</i>\n\n2\n00:00:03,000 --> 00:00:04,000\n[Tom] Hi.\n\n\
+                 3\n00:00:05,000 --> 00:00:06,000\n\u{266A} La la \u{266A}\n\n4\n00:00:07,000 --> 00:00:08,000\n(sighs)\n\u{0633}\u{0644}\u{0627}\u{0645}\n";
+        let spoken: Vec<bool> = parse_sub(t.as_bytes()).unwrap().cues().iter().map(|c| c.spoken).collect();
+        assert_eq!(spoken, [false, true, false, true]);
+        let a = b"[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\i1}(music)\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Yes, sir\n";
+        let spoken: Vec<bool> = parse_sub(a).unwrap().cues().iter().map(|c| c.spoken).collect();
+        assert_eq!(spoken, [false, true]);
     }
 
     #[test]

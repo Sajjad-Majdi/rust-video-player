@@ -137,7 +137,7 @@ impl Renderer {
             self.dc.BeginDraw();
             self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }));
             if video && world.st.has_media() {
-                self.fake_video(w - ui.drawer_width(), h)?;
+                self.fake_video(w, h)?;
             }
             let mut cx = PaintCx { d2d: &self.dc, dwrite: &self.dw, width: w, height: h, dpi: 96.0 * scale, data: world.data() };
             res = ui.paint(&mut cx, &world.st, now);
@@ -217,6 +217,7 @@ struct World {
     reduced: bool,
     online: ui_api::OnlineSubs,
     playlist: Vec<String>,
+    sub_text: [String; 2],
     update: ui_api::UpdateView,
 }
 
@@ -238,6 +239,7 @@ impl World {
             online: Default::default(),
             playlist: Vec::new(),
             update: Default::default(),
+            sub_text: Default::default(),
         }
     }
 
@@ -258,6 +260,7 @@ impl World {
             online: &self.online,
             playlist: &self.playlist,
             update: &self.update,
+            sub_text: &self.sub_text,
         }
     }
 
@@ -298,6 +301,7 @@ impl World {
 
     fn hits(&mut self) {
         let h = |release: &str, lang: &str, match_kind: u8, provider: &str, downloads: Option<u32>| ui_api::HitView {
+            key: format!("{provider}{release}{lang}"),
             release: release.into(),
             lang: lang.into(),
             match_kind,
@@ -307,13 +311,15 @@ impl World {
         };
         self.online.search = ui_api::SearchState::Done;
         self.online.hits = vec![
-            h("Mountain.Road.2024.1080p.WEB.x264", "fa", 0, "SubSource", Some(18234)),
-            h("Mountain.Road.2024.1080p.BluRay.x265", "fa", 1, "SubSource", Some(902)),
+            h("Mountain.Road.2024.1080p.WEB.x264", "fa", 0, "SubDL", None),
+            h("Mountain.Road.2024.1080p.BluRay.x265", "fa", 1, "Subf2m", None),
             h("Mountain.Road.2024.720p.WEB", "fa", 2, "SubDL", None),
-            h("Mountain.Road.2024.1080p.WEB.x264", "en", 0, "SubDL", Some(77120)),
+            h("Mountain.Road.2024.480p.WEB", "fa", 2, "SubDL", None),
+            h("Mountain.Road.2024.HDCAM", "fa", 2, "Subf2m", None),
+            h("Mountain.Road.2024.1080p.WEB.x264", "en", 0, "SubDL", None),
             h("Mountain Road 2024", "en", 2, "SubDL", None),
         ];
-        self.online.notes = vec!["SubSource is busy, try again in a minute.".into()];
+        self.online.notes = vec!["Subf2m is busy, try again later.".into()];
     }
 
     fn movie(&mut self) {
@@ -328,14 +334,14 @@ impl World {
         st.speed = 1.0;
         st.theme = "frost".into();
         st.audio_tracks = vec![
-            AudioTrack { id: 1, title: "".into(), lang: Some("eng".into()), codec: Some("eac3".into()), channels: Some(6), selected: true },
-            AudioTrack { id: 2, title: "دوبله فارسی".into(), lang: Some("per".into()), codec: Some("aac".into()), channels: Some(2), selected: false },
+            AudioTrack { id: 1, title: "".into(), lang: Some("eng".into()), codec: Some("eac3".into()), channels: Some(6), selected: true, external_path: None },
+            AudioTrack { id: 2, title: "دوبله فارسی".into(), lang: Some("per".into()), codec: Some("aac".into()), channels: Some(2), selected: false, external_path: None },
         ];
         st.subtitle_tracks = vec![
-            SubtitleTrack { id: 1, title: "".into(), lang: Some("fa".into()), external: true, external_path: Some(r"D:\Videos\Mountain Road (2024)\Mountain Road.fa.srt".into()), selected: true, selected_top: false },
-            SubtitleTrack { id: 2, title: "".into(), lang: Some("en".into()), external: false, external_path: None, selected: false, selected_top: false },
-            SubtitleTrack { id: 3, title: "Forced".into(), lang: Some("en".into()), external: false, external_path: None, selected: false, selected_top: false },
-            SubtitleTrack { id: 4, title: "زیرنویس تیم ترجمه".into(), lang: None, external: false, external_path: None, selected: false, selected_top: false },
+            SubtitleTrack { id: 1, title: "".into(), lang: Some("fa".into()), external: true, external_path: Some(r"D:\Videos\Mountain Road (2024)\Mountain Road.fa.srt".into()), selected: true, selected_top: false, codec: None },
+            SubtitleTrack { id: 2, title: "".into(), lang: Some("en".into()), external: false, external_path: None, selected: false, selected_top: false, codec: None },
+            SubtitleTrack { id: 3, title: "Forced".into(), lang: Some("en".into()), external: false, external_path: None, selected: false, selected_top: false, codec: None },
+            SubtitleTrack { id: 4, title: "زیرنویس تیم ترجمه".into(), lang: None, external: false, external_path: None, selected: false, selected_top: false, codec: None },
         ];
         st.video_size = Some(VideoSize { width: 1920, height: 800 });
         st.engine_ready = true;
@@ -543,6 +549,100 @@ fn scenes() -> Vec<(&'static str, fn(&mut Renderer) -> ())> {
                 s.shot(&format!("40c_playlist_dropped_{}", theme));
             }
         }),
+        ("47_look", |r| {
+            for (name, w, h, back, color, dist) in [("outline", 1280.0, 720.0, "", "#FFFFFF", 4.0), ("black", 1280.0, 720.0, "#000000", "#FFE45C", 4.0), ("small", 720.0, 405.0, "#14264F", "#FFFFFF", 8.0)] {
+                let mut s = Sim::new(r, w, h);
+                s.theme("midnight");
+                s.w.movie();
+                s.w.st.paused = false;
+                s.w.settings.subtitle_back = back.into();
+                s.w.settings.subtitle_color = color.into();
+                s.w.settings.subtitle_distance = dist;
+                s.w.sub_text = ["فقط می‌دونم فردا صبح که بیدار بشیم،\\Nبابانوئل اومده و رفته".into(), "All I know is, when we wake up tomorrow,\\N{\\i1}Santa{\\i0} will have been here.".into()];
+                s.run(6.0);
+                s.shot(&format!("47_look_{}", name));
+                s.move_to(w * 0.5, h * 0.5);
+                s.run(0.4);
+                s.click(Id::Gear);
+                s.run(0.6);
+                for _ in 0..8 {
+                    s.ev(UiEvent::Wheel { x: w - 100.0, y: h * 0.5, delta: -1.0, mods: Modifiers::NONE });
+                    s.run(0.1);
+                }
+                s.run(0.5);
+                s.shot(&format!("47b_look_settings_{}", name));
+            }
+        }),
+        ("49_fit", |r| {
+            for (theme, w, h) in [("frost", 1280.0, 720.0), ("midnight", 1280.0, 720.0), ("ember", 560.0, 400.0)] {
+                let mut s = Sim::new(r, w, h);
+                s.theme(theme);
+                s.w.movie();
+                s.run(1.0);
+                if w > 600.0 {
+                    s.click(Id::FitBtn);
+                } else {
+                    s.click(Id::MoreBtn);
+                    s.run(0.4);
+                    s.click(Id::Row(ui::G_MORE, 4));
+                }
+                s.run(0.5);
+                s.click(Id::Row(ui::G_FIT, 1));
+                s.run(0.5);
+                assert_eq!(s.w.settings.video_fit, "fill");
+                s.hover(Id::Row(ui::G_FIT, 2));
+                s.run(0.4);
+                s.shot(&format!("49_fit_{}", theme));
+            }
+        }),
+        // Wheel over the results, slider and colour clicks: checks, not only pictures.
+        ("48_touch", |r| {
+            let mut s = Sim::new(r, 1280.0, 720.0);
+            s.w.movie();
+            s.w.settings.preferred_sub_langs = vec!["fa".into(), "en".into()];
+            s.run(1.0);
+            s.click(Id::AvBtn);
+            s.run(0.5);
+            s.w.online.for_serial = s.w.serial;
+            s.w.hits();
+            s.click(Id::SubFind);
+            s.run(0.6);
+            let first = s.rect(Id::Row(ui::G_HIT, 0));
+            assert!(s.ui.rect_of(Id::Row(ui::G_HIT, 4)).is_none());
+            for _ in 0..4 {
+                s.ev(UiEvent::Wheel { x: first.cx(), y: first.cy() + 40.0, delta: -1.0, mods: Modifiers::NONE });
+                s.run(0.3);
+            }
+            assert!(s.ui.rect_of(Id::Row(ui::G_HIT, 4)).is_some(), "the wheel reaches the last result");
+            s.shot("48_hits_scrolled");
+            s.click(Id::AvBtn);
+            s.run(0.4);
+            s.click(Id::Gear);
+            s.run(0.6);
+            for _ in 0..12 {
+                s.ev(UiEvent::Wheel { x: 1180.0, y: 360.0, delta: -1.0, mods: Modifiers::NONE });
+                s.run(0.1);
+            }
+            s.run(0.4);
+            s.click(Id::Swatch(0, 1));
+            s.click(Id::Swatch(1, 1));
+            s.run(0.5);
+            assert_eq!((s.w.settings.subtitle_color.as_str(), s.w.settings.subtitle_back.as_str()), ("#FFE45C", "#000000"));
+            for _ in 0..4 {
+                s.ev(UiEvent::Wheel { x: 1180.0, y: 360.0, delta: -1.0, mods: Modifiers::NONE });
+                s.run(0.1);
+            }
+            s.run(0.4);
+            let t = s.rect(Id::Slider(1));
+            s.ev(UiEvent::MouseDown { x: t.x + 12.0, y: t.cy(), button: MouseButton::Left, mods: Modifiers::NONE });
+            s.move_to(t.cx(), t.cy() + 60.0);
+            s.ev(UiEvent::MouseUp { x: t.cx(), y: t.cy() + 60.0, button: MouseButton::Left, mods: Modifiers::NONE });
+            s.run(0.4);
+            assert_eq!(s.w.settings.subtitle_distance, 10.0);
+            s.move_to(300.0, 300.0);
+            assert_eq!(s.w.settings.subtitle_distance, 10.0, "the drag has ended");
+            s.shot("48b_example_after_a_change");
+        }),
         ("46_folder", |r| {
             let mut s = Sim::new(r, 1280.0, 720.0);
             s.w.movie();
@@ -586,15 +686,17 @@ fn scenes() -> Vec<(&'static str, fn(&mut Renderer) -> ())> {
                 s.click(Id::AvBtn);
                 s.run(0.5);
                 s.w.online.search = ui_api::SearchState::Searching;
+                s.w.online.pending = vec!["fa".into(), "en".into()];
                 s.w.online.for_serial = s.w.serial;
                 s.click(Id::SubFind);
                 s.run(0.6);
                 s.shot(&format!("42_online_searching_{}", theme));
                 s.w.hits();
+                s.w.online.pending = vec!["en".into()];
                 s.w.online.downloading = Some(1);
                 s.w.online.loaded = vec![0];
                 s.run(0.6);
-                s.hover(Id::Row(ui::G_HITT, 2));
+                s.hover(Id::Row(ui::G_HIT, 2));
                 s.run(0.3);
                 s.shot(&format!("42b_online_results_{}", theme));
                 s.click(Id::SubLangs);

@@ -42,6 +42,8 @@ const PROP_VIDEO_ROTATE: u64 = 40;
 const PROP_MEDIA_TITLE: u64 = 13;
 const PROP_SUB_DELAY: u64 = 14;
 const PROP_SUB_DELAY_TOP: u64 = 15;
+const PROP_SUB_TEXT: u64 = 16;
+const PROP_SUB_TEXT_TOP: u64 = 17;
 
 /// Bottom margin bounds in mpv's 720p virtual subtitle coordinate grid.
 const MIN_SUB_MARGIN_Y: i64 = 22;
@@ -97,6 +99,8 @@ pub enum EngineEvent {
     },
     VideoSize(Option<VideoSize>),
     MediaTitle(String),
+    /// The lines on screen now, for the player to draw ("" = none). Simple ASS tags (`{\\i1}`, `\\N`) are still in.
+    SubText { slot: SubSlot, text: String },
     Shutdown,
 }
 
@@ -126,9 +130,12 @@ pub struct MpvEngine {
     video_rotate: i64,
     video_h: Option<u32>,
     last_sub_margin_y: i64,
-    last_video_margin_right: f64,
-    last_sub_use_margins: bool,
     last_remote_cache: bool,
+    /// Bottom, top: what mpv reports, and whether the player draws it (else mpv does).
+    sub_text: [String; 2],
+    sub_plain: [bool; 2],
+    applied: Settings,
+    fit: Option<VideoFit>,
     /// The video output was opened before the first file; let it go again with the last one.
     vo_preopened: bool,
     seek_in_flight: bool,
@@ -199,9 +206,11 @@ impl MpvEngine {
             video_rotate: 0,
             video_h: None,
             last_sub_margin_y: MIN_SUB_MARGIN_Y,
-            last_video_margin_right: 0.0,
-            last_sub_use_margins: true,
             last_remote_cache: false,
+            sub_text: Default::default(),
+            sub_plain: [true; 2],
+            applied: settings.clone(),
+            fit: None,
             vo_preopened: preopen_vo,
             seek_in_flight: false,
             pending_seek: None,
@@ -257,6 +266,9 @@ impl MpvEngine {
             ("sub-auto", "no"),
             ("sub-codepage", "utf8:cp1256"),
             ("sub-ass", "yes"),
+            // Plain text subtitles are drawn by the player; `sync_sub_owner` turns this on for the others.
+            ("sub-visibility", "no"),
+            ("secondary-sub-visibility", "no"),
             ("sub-font", &sub_font),
             ("sub-font-size", &sub_size),
             ("sub-margin-y", "22"),
@@ -264,7 +276,6 @@ impl MpvEngine {
             ("secondary-sid", "no"),
             ("secondary-sub-pos", "0"),
             ("secondary-sub-scale", "1.0"),
-            ("secondary-sub-visibility", "yes"),
             ("secondary-sub-ass-override", "strip"),
             ("screenshot-format", "png"),
             ("volume-max", "150"),
@@ -290,10 +301,6 @@ impl MpvEngine {
         if let Some(fonts_dir) = bundled_fonts_dir() {
             let dir_str = fonts_dir.to_string_lossy();
             let _ = engine.set_option_str("sub-fonts-dir", &dir_str);
-        }
-
-        for &(k, v) in subtitle_style_options(&settings.subtitle_style) {
-            let _ = engine.set_option_str(k, v);
         }
 
         if !settings.preferred_sub_langs.is_empty() {
@@ -324,6 +331,8 @@ impl MpvEngine {
         engine.observe_property(PROP_VIDEO_ROTATE, "video-params/rotate", MPV_FORMAT_INT64);
         engine.observe_property(PROP_MEDIA_TITLE, "media-title", MPV_FORMAT_STRING);
         engine.observe_property(PROP_SUB_DELAY, "sub-delay", MPV_FORMAT_DOUBLE);
+        engine.observe_property(PROP_SUB_TEXT, "sub-text/ass", MPV_FORMAT_STRING);
+        engine.observe_property(PROP_SUB_TEXT_TOP, "secondary-sub-text/ass", MPV_FORMAT_STRING);
         engine.observe_property(
             PROP_SUB_DELAY_TOP,
             "secondary-sub-delay",
@@ -488,27 +497,6 @@ impl MpvEngine {
         let _ = self.set_property_double_async(prop, clamped);
     }
 
-    /// Push the video left beside the playlist drawer without resizing `video_hwnd` or recreating
-    /// mpv's D3D11 swap chain. When `ratio > 0`, also disable `sub-use-margins` so subtitles stay
-    /// horizontally centered on the video instead of running underneath the drawer.
-    pub fn set_video_right_margin(&mut self, ratio: f64) {
-        let clamped = if ratio.is_finite() {
-            ratio.clamp(0.0, 0.95)
-        } else {
-            0.0
-        };
-        if (clamped - self.last_video_margin_right).abs() < 1e-5 {
-            return;
-        }
-        self.last_video_margin_right = clamped;
-        let _ = self.set_property_double_async("video-margin-ratio-right", clamped);
-        let want_margins = clamped <= 1e-5;
-        if want_margins != self.last_sub_use_margins {
-            self.last_sub_use_margins = want_margins;
-            let _ = self.set_property_flag_async("sub-use-margins", want_margins);
-        }
-    }
-
     #[allow(dead_code)]
     pub fn select_subtitle(&mut self, id: Option<i64>) {
         self.select_subtitle_in(SubSlot::Bottom, id);
@@ -653,6 +641,22 @@ impl MpvEngine {
         Ok(())
     }
 
+    pub fn set_video_fit(&mut self, f: VideoFit) {
+        if self.fit == Some(f) {
+            return;
+        }
+        // mpv ignores the other four while the shape is free, so the switch between the two happens with no jump.
+        if f.keep_shape {
+            for (k, v) in [("panscan", f.panscan), ("video-zoom", f.zoom), ("video-scale-x", f.scale_x), ("video-scale-y", f.scale_y)] {
+                let _ = self.set_property_double_async(k, v);
+            }
+        }
+        if self.fit.map(|o| o.keep_shape) != Some(f.keep_shape) {
+            let _ = self.set_property_flag_async("keepaspect", f.keep_shape);
+        }
+        self.fit = Some(f);
+    }
+
     /// Keep subtitles above the UI control bar by updating `sub-margin-y`.
     pub fn set_sub_margin(&mut self, margin_px: u32, window_height_px: u32) {
         let margin_y = compute_sub_margin_y(margin_px, window_height_px);
@@ -670,28 +674,41 @@ impl MpvEngine {
         } else {
             "no"
         };
-        let _ = self.set_property_str_async("hwdec", hwdec);
-        let font = resolve_subtitle_font(&settings.subtitle_font);
-        let _ = self.set_property_str_async("sub-font", &font);
-        let _ = self.set_property_str_async("sub-font-size", &settings.subtitle_size.to_string());
-        for &(k, v) in subtitle_style_options(&settings.subtitle_style) {
-            let _ = self.set_property_str_async(k, v);
+        // Only what changed: a slider sends many settings a second, and some of these restart parts of mpv.
+        let old = std::mem::replace(&mut self.applied, settings.clone());
+        if old.hardware_decode != settings.hardware_decode {
+            let _ = self.set_property_str_async("hwdec", hwdec);
         }
-        let _ = self.set_property_str_async("slang", &settings.preferred_sub_langs.join(","));
-        let _ = self.set_property_str_async("alang", &settings.preferred_audio_langs.join(","));
-        self.set_volume(settings.volume);
-        self.set_muted(settings.muted);
+        if old.subtitle_font != settings.subtitle_font {
+            let font = resolve_subtitle_font(&settings.subtitle_font);
+            let _ = self.set_property_str_async("sub-font", &font);
+        }
+        if old.subtitle_size != settings.subtitle_size {
+            let _ = self.set_property_str_async("sub-font-size", &settings.subtitle_size.to_string());
+        }
+        if old.preferred_sub_langs != settings.preferred_sub_langs {
+            let _ = self.set_property_str_async("slang", &settings.preferred_sub_langs.join(","));
+        }
+        if old.preferred_audio_langs != settings.preferred_audio_langs {
+            let _ = self.set_property_str_async("alang", &settings.preferred_audio_langs.join(","));
+        }
+        if old.volume != settings.volume {
+            self.set_volume(settings.volume);
+        }
+        if old.muted != settings.muted {
+            self.set_muted(settings.muted);
+        }
     }
 
     /// Save the current rendered video frame (including active subtitles) to a PNG file.
-    pub fn screenshot(&mut self, out_path: &Path) -> Result<(), String> {
+    pub fn screenshot(&mut self, out_path: &Path, whole_window: bool) -> Result<(), String> {
         if let Some(parent) = out_path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
         let path_str = out_path.to_string_lossy();
-        self.command(&["screenshot-to-file", &path_str, "subtitles"])
+        self.command(&["screenshot-to-file", &path_str, if whole_window { "window" } else { "subtitles" }])
             .map_err(|_| "Could not save screenshot.".to_string())
     }
 
@@ -768,9 +785,11 @@ impl MpvEngine {
                     }
                 }
                 MPV_EVENT_PROPERTY_CHANGE => {
-                    if let Some(parsed) = self.handle_property_event(ev) {
-                        out.push(parsed);
+                    let parsed = self.handle_property_event(ev);
+                    if let Some(EngineEvent::Tracks { subtitles, .. }) = &parsed {
+                        self.sync_sub_owner(subtitles, &mut out);
                     }
+                    out.extend(parsed);
                 }
                 _ => {}
             }
@@ -794,6 +813,16 @@ impl MpvEngine {
             PROP_SPEED => read_prop_double(prop).map(|s| EngineEvent::Speed(clamp_speed(s))),
             PROP_SUB_DELAY => read_prop_double(prop).map(EngineEvent::SubDelay),
             PROP_SUB_DELAY_TOP => read_prop_double(prop).map(EngineEvent::SubDelayTop),
+            PROP_SUB_TEXT | PROP_SUB_TEXT_TOP => {
+                let slot = if ev.reply_userdata == PROP_SUB_TEXT { SubSlot::Bottom } else { SubSlot::Top };
+                let text = read_prop_string(prop).unwrap_or_default();
+                let i = slot as usize;
+                if self.sub_text[i] == text {
+                    return None;
+                }
+                self.sub_text[i] = text.clone();
+                self.sub_plain[i].then_some(EngineEvent::SubText { slot, text })
+            }
             PROP_EOF_REACHED => read_prop_flag(prop).map(EngineEvent::EofReached),
             PROP_MEDIA_TITLE => read_prop_string(prop).map(EngineEvent::MediaTitle),
             PROP_VIDEO_WIDTH => {
@@ -823,6 +852,31 @@ impl MpvEngine {
             }
             _ => None,
         }
+    }
+
+    /// Who draws the two subtitles: the player (plain text) or mpv (styled ASS, pictures).
+    fn sync_sub_owner(&mut self, tracks: &[SubtitleTrack], out: &mut Vec<EngineEvent>) {
+        for (i, slot, prop) in [(0, SubSlot::Bottom, "sub-visibility"), (1, SubSlot::Top, "secondary-sub-visibility")] {
+            let top = i == 1;
+            let plain = tracks.iter().find(|t| if top { t.selected_top } else { t.selected }).map(|t| t.plain_text(top)).unwrap_or(true);
+            if plain != self.sub_plain[i] {
+                self.sub_plain[i] = plain;
+                let _ = self.set_property_flag_async(prop, !plain);
+                let text = if plain { self.sub_text[i].clone() } else { String::new() };
+                out.push(EngineEvent::SubText { slot, text });
+            }
+        }
+    }
+
+    /// Add a sound file to the open video; `select` also plays it.
+    pub fn add_external_audio(&mut self, path: &Path, title: &str, lang: Option<&str>, select: bool) -> Result<(), String> {
+        let p = path.to_string_lossy();
+        let flags = if select { "select" } else { "auto" };
+        let rc = match lang {
+            Some(l) => self.command(&["audio-add", &p, flags, title, l]),
+            None => self.command(&["audio-add", &p, flags, title]),
+        };
+        rc.map_err(map_mpv_error).map(|_| ())
     }
 
     fn combined_video_size(&self) -> Option<VideoSize> {
@@ -963,6 +1017,19 @@ impl MpvEngine {
         }
     }
 
+    /// Language of the subtitle that is on now: `None` = no subtitle, `Some(None)` = it does not say.
+    pub fn shown_sub_lang(&self) -> Option<Option<String>> {
+        self.get_property_i64("current-tracks/sub/id")?;
+        let name = CString::new("current-tracks/sub/lang").ok()?;
+        let raw = unsafe { (self.api.mpv_get_property_string)(self.handle, name.as_ptr()) };
+        if raw.is_null() {
+            return Some(None);
+        }
+        let lang = unsafe { std::ffi::CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+        unsafe { (self.api.mpv_free)(raw.cast()) };
+        Some(Some(lang).filter(|l| !l.is_empty()))
+    }
+
     fn find_sub_track_id_by_load_key(&self, load_key: &str) -> Option<i64> {
         let c_name = CString::new("track-list").ok()?;
         let mut node = mpv_node {
@@ -1015,21 +1082,32 @@ impl Drop for MpvEngine {
     }
 }
 
-fn subtitle_style_options(style: &str) -> &'static [(&'static str, &'static str)] {
-    if style.eq_ignore_ascii_case("box") {
-        &[
-            ("sub-border-style", "opaque-box"),
-            ("sub-back-color", "#B8000000"),
-            ("sub-border-size", "6"),
-            ("sub-shadow-offset", "0"),
-        ]
-    } else {
-        &[
-            ("sub-border-style", "outline-and-shadow"),
-            ("sub-back-color", "#80000000"),
-            ("sub-border-size", "2.2"),
-            ("sub-shadow-offset", "1.2"),
-        ]
+/// What mpv needs to show the picture in one of the ways of `VIDEO_FITS`, or on the way from one to another.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoFit {
+    pub keep_shape: bool,
+    pub panscan: f64,
+    pub zoom: f64,
+    pub scale_x: f64,
+    pub scale_y: f64,
+}
+
+impl VideoFit {
+    /// `weights`: fill, stretch, original (0..1). Sizes in real pixels.
+    pub fn new(weights: [f32; 3], window: (u32, u32), video: (u32, u32)) -> Self {
+        let [fill, stretch, original] = weights.map(f64::from);
+        let (w, h, vw, vh) = (window.0.max(1) as f64, window.1.max(1) as f64, video.0.max(1) as f64, video.1.max(1) as f64);
+        // Over 1: bars at the sides; under 1: above and below.
+        let bars = (w / h) / (vw / vh);
+        let fit = (w / vw).min(h / vh);
+        Self {
+            keep_shape: stretch < 0.999,
+            panscan: fill,
+            // A film larger than the window stays whole.
+            zoom: (1.0 / fit).log2().min(0.0) * original,
+            scale_x: bars.max(1.0).powf(stretch),
+            scale_y: bars.recip().max(1.0).powf(stretch),
+        }
     }
 }
 
@@ -1179,6 +1257,7 @@ unsafe fn parse_track_list_node(
                     codec,
                     channels,
                     selected,
+                    external_path: node_map_get(map, "external-filename").and_then(|n| node_as_str(n)).filter(|s| !s.trim().is_empty()),
                 });
             }
             "sub" => {
@@ -1214,6 +1293,7 @@ unsafe fn parse_track_list_node(
                     external_path,
                     selected: selected_bottom,
                     selected_top,
+                    codec: node_map_get(map, "codec").and_then(|n| node_as_str(n)),
                 });
             }
             _ => {}
@@ -1373,11 +1453,17 @@ mod tests {
     }
 
     #[test]
-    fn subtitle_style_maps_box_and_outline() {
-        let box_opts = subtitle_style_options("box");
-        assert!(box_opts.contains(&("sub-border-style", "opaque-box")));
-        let out_opts = subtitle_style_options("outline");
-        assert!(out_opts.contains(&("sub-border-style", "outline-and-shadow")));
+    fn picture_fit_numbers() {
+        let film = (1280, 536);
+        let f = |w: [f32; 3]| VideoFit::new(w, (1920, 1080), film);
+        assert_eq!(f([0.0; 3]), VideoFit { keep_shape: true, panscan: 0.0, zoom: 0.0, scale_x: 1.0, scale_y: 1.0 });
+        assert_eq!(f([1.0, 0.0, 0.0]).panscan, 1.0);
+        let s = f([0.0, 1.0, 0.0]);
+        // The fitted picture is 804 high and has to grow to 1080.
+        assert!(!s.keep_shape && s.scale_x == 1.0 && (s.scale_y - 1080.0 / 804.0).abs() < 1e-9, "{s:?}");
+        let o = f([0.0, 0.0, 1.0]);
+        assert!((o.zoom.exp2() - 1280.0 / 1920.0).abs() < 1e-9);
+        assert_eq!(VideoFit::new([0.0, 0.0, 1.0], (640, 360), film).zoom, 0.0, "never larger than the window");
     }
 
     #[test]
