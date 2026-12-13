@@ -166,11 +166,26 @@ test('files: zip only, known hosts only, no key in errors', async () => {
 
 test('no other address works', async () => {
   for (const p of ['/', '/v1', '/v1/search', '/v2/search', '/v1/file/subdl/https:%2F%2Fa', '/v1/file/subdl/1-2-3', '/v1/file/subf2m/..%2Fx/english/1',
-    '/v1/file/subf2m/film/klingon/1', '/v1/file/subf2m/film/english/1/x', '/v1/search?t=a&l=fa']) {
+    '/v1/file/subf2m/film/klingon/1', '/v1/file/subf2m/film/english/1/x', '/v1/search?t=a&l=fa',
+    '/v1/engine/other.exe', '/v1/engine/rvp-engine-20261210.exe/extra', '/v1/engine/..%2Frvp-engine-20261210.exe']) {
     const r = await run(p, [['', () => new Response('x')]]);
     assert.ok(r.status === 404 || r.status === 400, p);
     assert.equal(r.asked.length, 0);
   }
+});
+
+test('streams engine package from engine-v1 release', async () => {
+  const payload = new Uint8Array([0x4d, 0x5a, 0x90, 0x00]);
+  const r = await run('/v1/engine/rvp-engine-20261210.exe', [
+    ['github.com/Sajjad-Majdi/rust-video-player/releases/download/engine-v1/rvp-engine-20261210.exe',
+      () => new Response(payload, { headers: { 'content-length': String(payload.length) } })],
+  ]);
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get('content-type'), 'application/octet-stream');
+  assert.equal(r.headers.get('content-length'), '4');
+  assert.match(r.headers.get('cache-control'), /immutable/);
+  const miss = await run('/v1/engine/rvp-engine-20990101.exe', []);
+  assert.equal(miss.status, 404);
 });
 
 test('limits requests', async () => {

@@ -148,10 +148,8 @@ impl S {
         }
         if self.sub_tw.running(now) {
             c.wake_at(now + 0.033);
-        }
-        // The host hears of a step only on a tick, so ask for ticks until it has the last one.
-        if self.fit_tw.iter().zip(self.fit_sent).any(|(t, sent)| t.at(now) != sent || t.running(now)) {
-            c.wake_at(now + 0.005);
+        } else if st.has_media() && (self.sub_tw.at(now) * self.dpi / 96.0).round() as u32 != self.sub_sent {
+            c.wake_at(now + 0.001);
         }
         if let Some(t) = self.load_since {
             if now < t + 0.25 {
@@ -748,7 +746,7 @@ impl S {
             self.vol_geom = None;
             return;
         }
-        let live = ch > 0.3;
+        let live = !st.has_media() || self.chrome_on || ch > 0.3;
         p.push_alpha(ch);
         p.push_move(0.0, 14.0 * (1.0 - ch));
         p.glass(bx, by, bw, bh, 18.0, 1.0);
@@ -989,9 +987,9 @@ impl S {
                     let x1 = sx + 84.0 - 10.0;
                     p.clip(sx, r.y, sw, 40.0);
                     p.push_alpha((sw / 40.0).min(1.0));
-                    let vd = self.vol_disp.get(c).clamp(0.0, 150.0);
-                    let fx = x0 + (x1 - x0) * vd / 150.0;
-                    let hund = x0 + (x1 - x0) * 100.0 / 150.0;
+                    let vd = self.vol_disp.get(c).clamp(0.0, 200.0);
+                    let fx = x0 + (x1 - x0) * vd / 200.0;
+                    let hund = x0 + (x1 - x0) * 100.0 / 200.0;
                     p.fill_rr(x0, cy - 2.0, x1 - x0, 4.0, 2.0, pal.t1.with_a(0.16));
                     p.fill_rr(x0, cy - 2.0, (fx.min(hund) - x0).max(0.0), 4.0, 2.0, pal.accent);
                     if fx > hund {
@@ -1169,7 +1167,7 @@ impl S {
         if ch <= 0.01 {
             return;
         }
-        let live = ch > 0.3;
+        let live = !st.has_media() || self.chrome_on || ch > 0.3;
         p.push_alpha(ch);
         p.push_move(0.0, -10.0 * (1.0 - ch));
 
@@ -1432,11 +1430,11 @@ impl S {
                     cx += icon_w;
                 }
                 if vol.is_some() {
-                    let v = self.pill_vol.get(c).clamp(0.0, 150.0);
+                    let v = self.pill_vol.get(c).clamp(0.0, 200.0);
                     let bw = 60.0;
-                    let hund = bw * 100.0 / 150.0;
+                    let hund = bw * 100.0 / 200.0;
                     p.fill_rr(cx, y + ph * 0.5 - 2.0, bw, 4.0, 2.0, pal.t1.with_a(0.16));
-                    let fw = bw * v / 150.0;
+                    let fw = bw * v / 200.0;
                     p.fill_rr(cx, y + ph * 0.5 - 2.0, fw.min(hund), 4.0, 2.0, pal.accent);
                     if fw > hund {
                         p.fill_rr(cx + hund - 1.0, y + ph * 0.5 - 2.0, fw - hund + 1.0, 4.0, 2.0, pal.boost);

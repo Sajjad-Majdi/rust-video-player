@@ -49,6 +49,8 @@ pub struct Settings {
     pub fit_window_to_video: bool,
     /// One of `VIDEO_FITS`.
     pub video_fit: String,
+    /// Fill letterbox/pillarbox bars in Fit mode with a soft blurred glow from the video's edges.
+    pub ambient_bars: bool,
     /// Before 1.1 the look was only "outline" or "box"; read once, see `sanitize`.
     #[serde(skip_serializing)]
     pub subtitle_style: String,
@@ -83,6 +85,7 @@ impl Default for Settings {
             window_bounds: None,
             fit_window_to_video: true,
             video_fit: VIDEO_FITS[0].to_string(),
+            ambient_bars: true,
             subtitle_style: String::new(),
             subtitle_color: "#FFFFFF".to_string(),
             subtitle_back: String::new(),
@@ -238,7 +241,7 @@ mod tests {
         let s = store.get();
         assert_eq!(s.version, SETTINGS_VERSION);
         assert_eq!(s.theme_id, "midnight");
-        assert_eq!(s.volume, 150.0); // sanitized
+        assert_eq!(s.volume, 200.0); // sanitized
         assert!(s.remember_position); // defaulted
         assert!(s.hardware_decode); // defaulted
         assert_eq!(s.subtitle_size, DEFAULT_SUBTITLE_SIZE);

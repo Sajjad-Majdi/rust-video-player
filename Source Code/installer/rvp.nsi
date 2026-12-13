@@ -1,25 +1,28 @@
-; Installer for Rust Video Player: per-user, no admin, Start menu shortcut, "Open with" entries, uninstaller.
-; Default apps are never changed: the app only appears in "Open with".
+; Thin online installer for RPlayer: per-user, no admin, Start menu shortcut, "Open with" entries, uninstaller.
+; Default apps are never changed: the app only registers itself in "Open with" and Default Apps.
+; On first install (or when libmpv-2.dll is missing/outdated), invokes `RustVideoPlayer.exe --ensure-engine`
+; to download and verify the shared video engine package once (~33 MB). Subsequent updates stay ~700 KB.
 ;
-; Full setup:
-;   makensis /DVERSION=1.0.0 /DSTAGE=<folder> /DOUTFILE=<setup.exe> rvp.nsi
-; Small update (exe + uninstaller only, refuses with exit code 3 if libmpv-2.dll is missing):
-;   makensis /DSMALL /DVERSION=1.0.0 /DSTAGE=<folder> /DOUTFILE=<update.exe> rvp.nsi
+; Standard thin setup (default):
+;   makensis /DVERSION=1.1.0 /DSTAGE=<folder> /DOUTFILE=<RPlayer-1.1.0-setup.exe> rvp.nsi
+; Optional full offline setup (bundles libmpv-2.dll directly):
+;   makensis /DFULL /DVERSION=1.1.0 /DSTAGE=<folder> /DOUTFILE=<setup.exe> rvp.nsi
 ; Optional test defines:
-;   /DAPPID=<custom app id>   /DSKIP_SHELL_REG
+;   /DAPPID=<custom app id>   /DSKIP_SHELL_REG   /DSKIP_ENGINE
 Unicode true
 SetCompressor /SOLID lzma
-!ifdef SMALL
-  SetCompressorDictSize 8
-!else
+!ifdef FULL
   SetCompressorDictSize 64
+!else
+  SetCompressorDictSize 8
 !endif
 RequestExecutionLevel user
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 
-!define APPNAME "Rust Video Player"
+!define APPNAME "RPlayer"
+!define OLD_APPNAME "Rust Video Player"
 !ifndef APPID
   !define APPID "com.sm.videoplayer"
 !endif
@@ -29,22 +32,14 @@ RequestExecutionLevel user
 !endif
 
 Name "${APPNAME}"
-!ifdef SMALL
-  Caption "${APPNAME} ${VERSION} Update"
-!else
-  Caption "${APPNAME} ${VERSION} Setup"
-!endif
+Caption "${APPNAME} ${VERSION} Setup"
 BrandingText "${APPNAME} ${VERSION}"
 OutFile "${OUTFILE}"
 InstallDir "$LOCALAPPDATA\Programs\${APPNAME}"
 InstallDirRegKey HKCU "Software\${APPID}" "InstallDir"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "${APPNAME}"
-!ifdef SMALL
-  VIAddVersionKey "FileDescription" "${APPNAME} update"
-!else
-  VIAddVersionKey "FileDescription" "${APPNAME} installer"
-!endif
+VIAddVersionKey "FileDescription" "${APPNAME} installer"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "CompanyName" "Sajjad Majdi"
@@ -98,16 +93,6 @@ Function .onInit
   ${GetOptions} $R0 "/NORUN" $R4
   IfErrors +2
     StrCpy $NoRun "1"
-
-!ifdef SMALL
-  ; Small update requires an existing install with libmpv-2.dll in place.
-  IfFileExists "$INSTDIR\libmpv-2.dll" small_ok
-    SetErrorLevel 3
-    IfSilent +2
-      MessageBox MB_OK|MB_ICONSTOP "Rust Video Player is not installed in this folder (libmpv-2.dll is missing). Please run the full installer."
-    Abort
-  small_ok:
-!endif
 FunctionEnd
 
 Function .onInstSuccess
@@ -133,87 +118,6 @@ Function WaitForOldPid
   wait_done:
 FunctionEnd
 
-!ifndef SMALL
-; Compare two files byte-for-byte. Input on stack: path2 (top), path1. Output on stack: "1" if equal, "0" if different.
-Function FilesEqual
-  Exch $R1 ; path2
-  Exch
-  Exch $R0 ; path1
-  Push $0
-  Push $1
-  Push $2
-  Push $3
-  Push $4
-  Push $5
-  Push $6
-  Push $7
-  Push $8
-  Push $9
-
-  StrCpy $9 "0" ; result = different
-  StrCpy $0 "-1"
-  StrCpy $1 "-1"
-  StrCpy $4 "0"
-  StrCpy $5 "0"
-
-  ; GENERIC_READ=0x80000000, FILE_SHARE_READ|WRITE|DELETE=7, OPEN_EXISTING=3, FILE_FLAG_SEQUENTIAL_SCAN=0x08000000
-  System::Call 'kernel32::CreateFileW(t R0, i 0x80000000, i 7, p 0, i 3, i 0x08000000, p 0) p.r0'
-  IntCmp $0 -1 fe_cleanup
-  System::Call 'kernel32::CreateFileW(t R1, i 0x80000000, i 7, p 0, i 3, i 0x08000000, p 0) p.r1'
-  IntCmp $1 -1 fe_cleanup
-
-  System::Call 'kernel32::GetFileSizeEx(p r0, *l.r2) i.r6'
-  IntCmp $6 0 fe_cleanup
-  System::Call 'kernel32::GetFileSizeEx(p r1, *l.r3) i.r6'
-  IntCmp $6 0 fe_cleanup
-  StrCmp $2 $3 0 fe_cleanup
-
-  System::Alloc 1048576
-  Pop $4
-  IntCmp $4 0 fe_cleanup
-  System::Alloc 1048576
-  Pop $5
-  IntCmp $5 0 fe_cleanup
-
-  fe_loop:
-    System::Call 'kernel32::ReadFile(p r0, p r4, i 1048576, *i.r6, p 0) i.r8'
-    IntCmp $8 0 fe_cleanup
-    System::Call 'kernel32::ReadFile(p r1, p r5, i 1048576, *i.r7, p 0) i.r8'
-    IntCmp $8 0 fe_cleanup
-    IntCmp $6 $7 0 fe_cleanup fe_cleanup
-    IntCmp $6 0 fe_same
-    System::Call 'msvcrt::memcmp(p r4, p r5, i r6) i.r8 ? c'
-    IntCmp $8 0 fe_loop fe_cleanup fe_cleanup
-
-  fe_same:
-    StrCpy $9 "1"
-
-  fe_cleanup:
-    IntCmp $4 0 +2
-      System::Free $4
-    IntCmp $5 0 +2
-      System::Free $5
-    IntCmp $0 -1 +2
-      System::Call 'kernel32::CloseHandle(p r0)'
-    IntCmp $1 -1 +2
-      System::Call 'kernel32::CloseHandle(p r1)'
-
-  StrCpy $R0 $9
-  Pop $9
-  Pop $8
-  Pop $7
-  Pop $6
-  Pop $5
-  Pop $4
-  Pop $3
-  Pop $2
-  Pop $1
-  Pop $0
-  Pop $R1
-  Exch $R0
-FunctionEnd
-!endif
-
 Section "${APPNAME}"
   StrCmp $IsUpdate "1" 0 +2
     Call WaitForOldPid
@@ -231,43 +135,42 @@ Section "${APPNAME}"
   File "${STAGE}\${EXE}"
   Delete /REBOOTOK "$INSTDIR\${EXE}.old"
 
-!ifndef SMALL
-  ; Only rename/replace libmpv-2.dll when missing or different from the installed copy.
-  IfFileExists "$INSTDIR\libmpv-2.dll" check_dll
-    File "${STAGE}\libmpv-2.dll"
-    Goto dll_done
-  check_dll:
-    Delete "$INSTDIR\libmpv-2.dll.new"
-    File "/oname=libmpv-2.dll.new" "${STAGE}\libmpv-2.dll"
-    Push "$INSTDIR\libmpv-2.dll"
-    Push "$INSTDIR\libmpv-2.dll.new"
-    Call FilesEqual
-    Pop $0
-    StrCmp $0 "1" dll_same
-      Rename "$INSTDIR\libmpv-2.dll" "$INSTDIR\libmpv-2.dll.old"
-      Rename "$INSTDIR\libmpv-2.dll.new" "$INSTDIR\libmpv-2.dll"
-      Delete /REBOOTOK "$INSTDIR\libmpv-2.dll.old"
-      Goto dll_done
-    dll_same:
-      Delete "$INSTDIR\libmpv-2.dll.new"
-  dll_done:
-
-  File "${STAGE}\LICENSE.GPL-2.0.txt"
-  File "${STAGE}\LIBMPV-SOURCE.txt"
   SetOutPath "$INSTDIR\fonts"
   File "${STAGE}\fonts\Vazirmatn-Medium.ttf"
   File "${STAGE}\fonts\OFL.txt"
   SetOutPath "$INSTDIR"
+
+!ifdef FULL
+  IfFileExists "$INSTDIR\libmpv-2.dll" 0 +2
+    Rename "$INSTDIR\libmpv-2.dll" "$INSTDIR\libmpv-2.dll.old"
+  File "${STAGE}\libmpv-2.dll"
+  Delete /REBOOTOK "$INSTDIR\libmpv-2.dll.old"
+  File "${STAGE}\LICENSE.GPL-2.0.txt"
+  File "${STAGE}\LIBMPV-SOURCE.txt"
+!else
+!ifndef SKIP_ENGINE
+  DetailPrint "Checking video engine..."
+  IfSilent engine_silent engine_interactive
+  engine_silent:
+    ExecWait '"$INSTDIR\${EXE}" --ensure-engine --silent' $0
+    Goto engine_check
+  engine_interactive:
+    ExecWait '"$INSTDIR\${EXE}" --ensure-engine' $0
+  engine_check:
+    IntCmp $0 0 engine_ok
+      SetErrorLevel $0
+      Abort "Video engine installation was canceled or failed."
+  engine_ok:
+!endif
 !endif
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
 !ifndef SKIP_SHELL_REG
-  StrCmp $IsUpdate "1" skip_reg
-    ExecWait '"$INSTDIR\${EXE}" --register'
-    CreateShortcut "$SMPROGRAMS\${APPNAME}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
-    System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
-  skip_reg:
+  ExecWait '"$INSTDIR\${EXE}" --register'
+  Delete "$SMPROGRAMS\${OLD_APPNAME}.lnk"
+  CreateShortcut "$SMPROGRAMS\${APPNAME}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 !endif
 
   WriteRegStr HKCU "Software\${APPID}" "InstallDir" "$INSTDIR"
@@ -287,6 +190,7 @@ Section "Uninstall"
 !ifndef SKIP_SHELL_REG
   ExecWait '"$INSTDIR\${EXE}" --unregister'
   Delete "$SMPROGRAMS\${APPNAME}.lnk"
+  Delete "$SMPROGRAMS\${OLD_APPNAME}.lnk"
 !endif
   Delete /REBOOTOK "$INSTDIR\${EXE}"
   Delete /REBOOTOK "$INSTDIR\${EXE}.old"

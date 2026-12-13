@@ -6,7 +6,8 @@ pub use crate::core::command::{
 pub use crate::core::keymap::{BindingCondition, KeyBinding, KeyCode, Keymap, Modifiers};
 pub use crate::core::paths::{
     data_dir, display_title, is_subtitle_path, is_audio_path, is_video_path, normalize_path_key, write_atomic,
-    AUDIO_EXTENSIONS, REGISTERED_VIDEO_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS,
+    AUDIO_EXTENSIONS, REGISTERED_SUBTITLE_EXTENSIONS, REGISTERED_VIDEO_EXTENSIONS,
+    SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS,
 };
 pub use crate::core::playlist::{
     natural_cmp_ci, FolderOrderEntry, FolderPlaylist, PlaylistOrderStore,

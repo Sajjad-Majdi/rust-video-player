@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::settings::Settings;
 
 pub const MIN_VOLUME: f64 = 0.0;
-pub const MAX_VOLUME: f64 = 150.0;
+pub const MAX_VOLUME: f64 = 200.0;
 pub const VOLUME_STEP: f64 = 5.0;
 
 pub const MIN_SPEED: f64 = 0.25;
@@ -74,8 +74,6 @@ pub enum Command {
     PlayPlaylistIndex { index: usize },
     /// Reserve vertical pixels above the bottom edge so subtitles sit above the control bar.
     SetSubMargin { margin_px: u32 },
-    /// How the picture sits in the window: how far (0..1) it is from "fit" to each of the other three ways.
-    SetVideoFit { fill: f32, stretch: f32, original: f32 },
     /// Persist a new UI theme identifier.
     SetTheme { theme_id: String },
     /// Persist updated settings from the UI settings screen.
@@ -175,7 +173,7 @@ mod tests {
     #[test]
     fn volume_and_speed_clamping() {
         assert_eq!(clamp_volume(-10.0), 0.0);
-        assert_eq!(clamp_volume(200.0), 150.0);
+        assert_eq!(clamp_volume(250.0), 200.0);
         assert_eq!(clamp_volume(f64::NAN), 100.0);
         assert_eq!(clamp_volume(42.4), 42.0);
 

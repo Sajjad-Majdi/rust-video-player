@@ -4,6 +4,7 @@ pub use rust_video_player::core;
 
 mod app;
 mod engine;
+mod engine_fetch;
 mod pipe;
 mod registry;
 mod subs;
@@ -40,6 +41,8 @@ fn make_ui() -> Box<dyn ui_api::Ui> {
 struct CliArgs {
     register: bool,
     unregister: bool,
+    ensure_engine: bool,
+    silent: bool,
     hidden: bool,
     after_update: bool,
     path: Option<PathBuf>,
@@ -49,6 +52,8 @@ fn parse_cli() -> CliArgs {
     let mut args = CliArgs {
         register: false,
         unregister: false,
+        ensure_engine: false,
+        silent: false,
         hidden: false,
         after_update: false,
         path: None,
@@ -63,6 +68,14 @@ fn parse_cli() -> CliArgs {
                 }
                 "--unregister" => {
                     args.unregister = true;
+                    continue;
+                }
+                "--ensure-engine" => {
+                    args.ensure_engine = true;
+                    continue;
+                }
+                "--silent" => {
+                    args.silent = true;
                     continue;
                 }
                 "--hidden" => {
@@ -166,6 +179,9 @@ fn main() {
     if cli.unregister {
         let code = if registry::unregister().is_ok() { 0 } else { 1 };
         process::exit(code);
+    }
+    if cli.ensure_engine {
+        process::exit(engine_fetch::run(cli.silent));
     }
 
     // Isolated test runs (`--hidden` or `RVP_PIPE`) bypass the global single-instance lock.

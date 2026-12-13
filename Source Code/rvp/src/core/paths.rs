@@ -24,6 +24,8 @@ pub const REGISTERED_VIDEO_EXTENSIONS: &[&str] = &[
 
 /// Supported external subtitle extensions.
 pub const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "vtt"];
+/// Subtitle extensions registered with Windows "Open with" and Default Apps (`--register`).
+pub const REGISTERED_SUBTITLE_EXTENSIONS: &[&str] = &[".srt", ".ass", ".ssa", ".vtt"];
 pub const AUDIO_EXTENSIONS: &[&str] = &["mka", "m4a", "mp3", "aac", "ac3", "eac3", "dts", "flac", "ogg", "opus", "wav", "wma"];
 
 /// Resolve the application data directory.

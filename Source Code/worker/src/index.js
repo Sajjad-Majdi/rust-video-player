@@ -8,6 +8,7 @@
 //          { end: true } or { error: code }                     always the last line
 //   GET /v1/file/subdl/<a>-<b>                 -> the zip (only for files SubDL does not hand out without a key)
 //   GET /v1/file/subf2m/<slug>/<lang>/<id>     -> the zip
+//   GET /v1/engine/rvp-engine-<YYYYMMDD>.exe   -> streamed video engine package from GitHub release engine-v1
 //
 // Nothing else is accepted, and no address is ever taken from the caller. The SubDL key stays here: SubDL puts it
 // into every download address of its answer, so only the numeric file id of an address is passed on.
@@ -18,6 +19,7 @@ const SUBDL_API = 'https://api.subdl.com/api/v1/subtitles';
 const SUBDL_DL = 'https://dl.subdl.com/subtitle/';
 const SUBF2M = 'https://subf2m.co';
 const SUBF2M_FILES = 'isubcdn.com';
+const ENGINE_ORIGIN = 'https://github.com/Sajjad-Majdi/rust-video-player/releases/download/engine-v1/';
 const AGENT = 'RustVideoPlayer (subtitle search)';
 
 const FETCH_MS = 8000;
@@ -111,6 +113,9 @@ async function route(request, env, ctx) {
   if (p[0] === 'v2' && p[1] === 'search' && p.length === 2) {
     const q = readQuery(url.searchParams);
     return q ? lines(ctx, (send) => search(q, inner, send)) : fail(400, 'bad_request');
+  }
+  if (p[0] === 'v1' && p[1] === 'engine' && p.length === 3 && /^rvp-engine-\d{8}\.exe$/.test(p[2])) {
+    return engineFile(p[2]);
   }
   if (p[0] !== 'v1' || p[1] !== 'file') return fail(404, 'not_found');
   const subdl = p[2] === 'subdl' && p.length === 4 && /^\d{1,12}-\d{1,12}$/.test(p[3]);
@@ -482,6 +487,26 @@ async function zipAnswer(r) {
   // Only an archive goes out: an error page could hold anything.
   if (body[0] !== 0x50 || body[1] !== 0x4b) throw new Upstream('format');
   return new Response(body, { headers: { 'content-type': 'application/zip', 'cache-control': 'public, max-age=2592000' } });
+}
+
+async function engineFile(name) {
+  let r;
+  try {
+    r = await fetch(`${ENGINE_ORIGIN}${name}`, { headers: { 'user-agent': AGENT }, redirect: 'follow' });
+  } catch {
+    throw new Upstream('down');
+  }
+  if (r.status === 404) return fail(404, 'not_found');
+  if (r.status === 429) throw new Upstream('busy');
+  if (r.status !== 200) throw new Upstream('down');
+  const headers = {
+    'content-type': 'application/octet-stream',
+    'content-disposition': `attachment; filename="${name}"`,
+    'cache-control': 'public, max-age=31536000, immutable',
+  };
+  const len = r.headers.get('content-length');
+  if (len) headers['content-length'] = len;
+  return new Response(r.body, { headers });
 }
 
 // ---------------------------------------------------------------- small helpers

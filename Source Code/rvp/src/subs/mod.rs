@@ -84,7 +84,10 @@ pub struct SubsService {
     notify_msg: u32,
     data_dir: PathBuf,
     keys: ProviderKeys,
-    events: Arc<Mutex<VecDeque<SubsEvent>>>,
+    events: Arc<Mutex<VecDeque<(u64, SubsEvent)>>>,
+    search_gen: u64,
+    download_gen: u64,
+    sync_gen: u64,
     search_cancel: Option<Arc<AtomicBool>>,
     download_cancel: Option<Arc<AtomicBool>>,
     sync_cancel: Option<Arc<AtomicBool>>,
@@ -101,6 +104,9 @@ impl SubsService {
             data_dir,
             keys,
             events: Arc::new(Mutex::new(VecDeque::new())),
+            search_gen: 0,
+            download_gen: 0,
+            sync_gen: 0,
             search_cancel: None,
             download_cancel: None,
             sync_cancel: None,
@@ -114,24 +120,40 @@ impl SubsService {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        guard.drain(..).collect()
+        guard
+            .drain(..)
+            .filter_map(|(job_gen, ev)| {
+                let want = match &ev {
+                    SubsEvent::SearchDone { .. } | SubsEvent::SearchFailed { .. } => self.search_gen,
+                    SubsEvent::DownloadDone { .. } | SubsEvent::DownloadFailed { .. } => self.download_gen,
+                    SubsEvent::SyncProgress { .. }
+                    | SubsEvent::SyncDone { .. }
+                    | SubsEvent::SyncFailed { .. } => self.sync_gen,
+                };
+                (job_gen == want).then_some(ev)
+            })
+            .collect()
     }
 
     pub fn cancel_all(&mut self) {
+        self.search_gen = self.search_gen.wrapping_add(1);
+        self.download_gen = self.download_gen.wrapping_add(1);
+        self.sync_gen = self.sync_gen.wrapping_add(1);
         if let Some(c) = self.search_cancel.take() {
-            c.store(true, Ordering::Relaxed);
+            c.store(true, Ordering::Release);
         }
         if let Some(c) = self.download_cancel.take() {
-            c.store(true, Ordering::Relaxed);
+            c.store(true, Ordering::Release);
         }
         if let Some(c) = self.sync_cancel.take() {
-            c.store(true, Ordering::Relaxed);
+            c.store(true, Ordering::Release);
         }
     }
 
     pub fn cancel_sync(&mut self) {
+        self.sync_gen = self.sync_gen.wrapping_add(1);
         if let Some(c) = self.sync_cancel.take() {
-            c.store(true, Ordering::Relaxed);
+            c.store(true, Ordering::Release);
         }
     }
 
@@ -156,6 +178,11 @@ impl SubsService {
         self.search_cache.insert(key, entry);
     }
 
+    pub fn invalidate_cache(&mut self, video_path: &Path, langs: &[String]) {
+        let key = Self::cache_key(video_path, langs);
+        self.search_cache.remove(&key);
+    }
+
     pub fn start_search(
         &mut self,
         serial: u64,
@@ -164,8 +191,10 @@ impl SubsService {
         quiet: bool,
     ) -> Result<(), String> {
         if let Some(prev) = self.search_cancel.take() {
-            prev.store(true, Ordering::Relaxed);
+            prev.store(true, Ordering::Release);
         }
+        self.search_gen = self.search_gen.wrapping_add(1);
+        let job_gen = self.search_gen;
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.search_cancel = Some(Arc::clone(&cancel));
@@ -195,11 +224,11 @@ impl SubsService {
                 };
                 let partial = |o: SearchOutcome| {
                     if !quiet {
-                        push_and_notify(&events, hwnd_raw, notify_msg, event(o, false));
+                        push_and_notify(&events, hwnd_raw, notify_msg, job_gen, event(o, false));
                     }
                 };
                 let res = providers::search_all(&video_rel, &norm_langs, &keys, &cancel, &partial);
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Acquire) {
                     return;
                 }
                 let ev = match res {
@@ -210,7 +239,7 @@ impl SubsService {
                         error,
                     },
                 };
-                push_and_notify(&events, hwnd_raw, notify_msg, ev);
+                push_and_notify(&events, hwnd_raw, notify_msg, job_gen, ev);
             });
 
         Ok(())
@@ -230,8 +259,10 @@ impl SubsService {
             .ok_or_else(|| "Selected subtitle is no longer available.".to_string())?;
 
         if let Some(prev) = self.download_cancel.take() {
-            prev.store(true, Ordering::Relaxed);
+            prev.store(true, Ordering::Release);
         }
+        self.download_gen = self.download_gen.wrapping_add(1);
+        let job_gen = self.download_gen;
         let cancel = Arc::new(AtomicBool::new(false));
         self.download_cancel = Some(Arc::clone(&cancel));
 
@@ -255,7 +286,7 @@ impl SubsService {
                     &keys,
                     &cancel,
                 );
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Acquire) {
                     return;
                 }
                 let ev = match res {
@@ -268,7 +299,7 @@ impl SubsService {
                     },
                     Err(error) => SubsEvent::DownloadFailed { serial, error },
                 };
-                push_and_notify(&events, hwnd_raw, notify_msg, ev);
+                push_and_notify(&events, hwnd_raw, notify_msg, job_gen, ev);
             });
 
         Ok(())
@@ -284,8 +315,10 @@ impl SubsService {
         known_duration: f64,
     ) {
         if let Some(prev) = self.sync_cancel.take() {
-            prev.store(true, Ordering::Relaxed);
+            prev.store(true, Ordering::Release);
         }
+        self.sync_gen = self.sync_gen.wrapping_add(1);
+        let job_gen = self.sync_gen;
         let cancel = Arc::new(AtomicBool::new(false));
         self.sync_cancel = Some(Arc::clone(&cancel));
 
@@ -305,7 +338,7 @@ impl SubsService {
                     Instant::now() - Duration::from_secs(1),
                 ));
                 let on_progress = |fraction: f32, matching: bool| {
-                    if cancel.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Acquire) {
                         return;
                     }
                     let mut st = match throttle.lock() {
@@ -324,6 +357,7 @@ impl SubsService {
                             &events,
                             hwnd_raw,
                             notify_msg,
+                            job_gen,
                             SubsEvent::SyncProgress {
                                 serial,
                                 slot,
@@ -343,7 +377,7 @@ impl SubsService {
                     &cancel,
                     &on_progress,
                 );
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Acquire) {
                     return;
                 }
                 let ev = match res {
@@ -360,7 +394,7 @@ impl SubsService {
                         error,
                     },
                 };
-                push_and_notify(&events, hwnd_raw, notify_msg, ev);
+                push_and_notify(&events, hwnd_raw, notify_msg, job_gen, ev);
             });
     }
 
@@ -380,9 +414,10 @@ impl Drop for SubsService {
 }
 
 fn push_and_notify(
-    events: &Arc<Mutex<VecDeque<SubsEvent>>>,
+    events: &Arc<Mutex<VecDeque<(u64, SubsEvent)>>>,
     hwnd_raw: isize,
     notify_msg: u32,
+    job_gen: u64,
     ev: SubsEvent,
 ) {
     {
@@ -390,7 +425,7 @@ fn push_and_notify(
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        guard.push_back(ev);
+        guard.push_back((job_gen, ev));
     }
     if hwnd_raw != 0 {
         unsafe {

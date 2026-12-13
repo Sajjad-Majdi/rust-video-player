@@ -345,7 +345,7 @@ pub struct Pill {
     pub at: f64,
     pub danger: bool,
     pub icon: Option<char>,
-    /// Volume pill: level 0..150.
+    /// Volume pill: level 0..200.
     pub vol: Option<f32>,
     pub clear_error: bool,
 }
@@ -421,9 +421,8 @@ pub(crate) struct S {
     pub chrome_tw: Tween,
     pub last_act: f64,
     pub sub_tw: Tween,
-    /// Fill, stretch, original: how much of each the picture has now, and what the host knows.
+    /// Fill, stretch, original weights (0..1) for the bar icon morph.
     pub fit_tw: [Tween; 3],
-    pub fit_sent: [f32; 3],
     pub sub_sent: u32,
     pub sheet_shift: Tween,
 
@@ -466,6 +465,8 @@ pub(crate) struct S {
     pub seek_hover: bool,
     pub seek_grow: Tween,
     pub seek_drag: bool,
+    pub seek_drag_x0: f32,
+    pub seek_drag_moved: bool,
     pub drag_frac: f64,
     pub drag_was_playing: bool,
     pub last_scrub: f64,
@@ -610,7 +611,6 @@ impl S {
             last_act: 0.0,
             sub_tw: Tween::new(0.0),
             fit_tw: [Tween::new(0.0), Tween::new(0.0), Tween::new(0.0)],
-            fit_sent: [0.0; 3],
             sub_sent: u32::MAX,
             sheet_shift: Tween::new(0.0),
             theme_cur: String::new(),
@@ -643,6 +643,8 @@ impl S {
             seek_hover: false,
             seek_grow: Tween::new(0.0),
             seek_drag: false,
+            seek_drag_x0: 0.0,
+            seek_drag_moved: false,
             drag_frac: 0.0,
             drag_was_playing: false,
             last_scrub: 0.0,
@@ -840,6 +842,7 @@ impl S {
                 }
                 self.title.set(&st.title, now);
                 self.last_act = now;
+                self.pending_click = None;
                 self.skip = None;
                 self.pending_seek = None;
                 self.glide = None;
@@ -970,6 +973,15 @@ impl S {
         self.max_tw.out(if data.maximized || st.fullscreen { 1.0 } else { 0.0 }, now, 0.25);
         self.pin_tw.to(if st.always_on_top { 1.0 } else { 0.0 }, now, 0.35, Ease::Spring);
         self.sub_on_tw.out(if st.subtitle_tracks.iter().any(|t| t.selected || t.selected_top) { 1.0 } else { 0.0 }, now, 0.25);
+        let fit_mode = panels::fit_index(data.settings);
+        for (i, t) in self.fit_tw.iter_mut().enumerate() {
+            let to = if fit_mode == i + 1 { 1.0 } else { 0.0 };
+            if st.has_media() {
+                t.out(to, now, 0.22);
+            } else {
+                t.snap(to);
+            }
+        }
         if !self.vol_drag {
             let v = if st.muted { 0.0 } else { st.volume as f32 };
             self.vol_disp.out(v, now, 0.2);
@@ -1024,21 +1036,6 @@ impl S {
             out.push(Command::SetSubMargin { margin_px: px });
         } else if !st.has_media() {
             self.sub_sent = px;
-        }
-        // The picture glides from one way to the other.
-        let mode = panels::fit_index(data.settings);
-        for (i, t) in self.fit_tw.iter_mut().enumerate() {
-            let to = if mode == i + 1 { 1.0 } else { 0.0 };
-            if st.has_media() {
-                t.out(to, now, 0.28);
-            } else {
-                t.snap(to);
-            }
-        }
-        let w = [0, 1, 2].map(|i| self.fit_tw[i].at(now));
-        if w != self.fit_sent {
-            self.fit_sent = w;
-            out.push(Command::SetVideoFit { fill: w[0], stretch: w[1], original: w[2] });
         }
         self.hide_cursor = st.is_playing() && !self.chrome_on && self.pointer_in && self.pop.is_none() && !self.upd_open && !self.sheet_open && !self.drawer_open();
     }
@@ -1376,6 +1373,7 @@ impl S {
                     1 => s.auto_next = !s.auto_next,
                     2 => s.fit_window_to_video = !s.fit_window_to_video,
                     4 => s.suggest_online_subs = !s.suggest_online_subs,
+                    5 => s.ambient_bars = !s.ambient_bars,
                     _ => s.hardware_decode = !s.hardware_decode,
                 },
                 out,
@@ -1476,9 +1474,9 @@ impl S {
             return;
         }
         let f = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
-        let mut v = (f * 150.0).round();
+        let mut v = (f * 200.0).round();
         // Soft stop at 100%.
-        if (v - 100.0).abs() <= 4.0 {
+        if (v - 100.0).abs() <= 5.0 {
             v = 100.0;
         }
         self.vol_disp.snap(v);
@@ -1499,7 +1497,18 @@ impl S {
             self.last_act = now;
         }
         if self.seek_drag {
-            self.scrub(x, st, now, out, false);
+            if !self.seek_drag_moved {
+                if (x - self.seek_drag_x0).abs() > 4.0 {
+                    self.seek_drag_moved = true;
+                    if self.drag_was_playing {
+                        out.push(Command::SetPaused { paused: true });
+                    }
+                    self.last_scrub = 0.0;
+                    self.scrub(x, st, now, out, false);
+                }
+            } else {
+                self.scrub(x, st, now, out, false);
+            }
         }
         if self.vol_drag {
             self.vol_from_x(x, st.muted, out);
@@ -1522,7 +1531,7 @@ impl S {
             if ((x - px).powi(2) + (y - py).powi(2)).sqrt() > 4.0 {
                 self.press_video = None;
                 self.release(now);
-                if !st.fullscreen {
+                if !st.fullscreen || py < 36.0 {
                     out.push(Command::WindowStartDrag);
                 }
             }
@@ -1705,6 +1714,9 @@ impl S {
             self.tip_vis.out(0.0, now, 0.1);
         }
         self.tip_block = id;
+        if button != MouseButton::Left || id != Id::None {
+            self.pending_click = None;
+        }
         if button == MouseButton::Right {
             self.close_popup(now);
             if id == Id::None && st.has_media() && !self.sheet_open {
@@ -1725,17 +1737,33 @@ impl S {
             Some(PopKind::More) => Id::MoreBtn,
             _ => Id::None,
         };
-        let switch = own != id && matches!(id, Id::AvBtn | Id::SpeedBtn | Id::FitBtn | Id::ListBtn | Id::MoreBtn);
+        let switch = own != id
+            && matches!(
+                id,
+                Id::AvBtn
+                    | Id::SpeedBtn
+                    | Id::FitBtn
+                    | Id::ListBtn
+                    | Id::MoreBtn
+                    | Id::Gear
+                    | Id::Pin
+                    | Id::TitleTab
+                    | Id::Min
+                    | Id::Max
+                    | Id::Close
+            );
         if self.pop.is_some() && !id.is_popup() && !switch {
             self.close_popup(now);
             self.swallow = true;
             return;
         }
-        // The update card closes the same way.
+        // The update card closes on outside clicks, while top-bar / control buttons still act on the first click.
         if self.upd_open && !matches!(id, Id::UpdBtn | Id::UpdGo | Id::UpdLater | Id::CardBg) {
             self.close_popup(now);
-            self.swallow = true;
-            return;
+            if !switch {
+                self.swallow = true;
+                return;
+            }
         }
         self.press(id, now);
         match id {
@@ -1743,13 +1771,18 @@ impl S {
             Id::Seek => {
                 if st.duration > 0.0 {
                     self.seek_drag = true;
+                    self.seek_drag_x0 = x;
+                    self.seek_drag_moved = false;
                     self.glide = None;
                     self.drag_was_playing = st.is_playing();
-                    if self.drag_was_playing {
-                        out.push(Command::SetPaused { paused: true });
-                    }
-                    self.last_scrub = 0.0;
-                    self.scrub(x, st, now, out, false);
+                    self.drag_frac = self.seek_frac(x);
+                    let secs = self.drag_frac * st.duration;
+                    self.last_scrub = now;
+                    out.push(Command::SeekAbs {
+                        seconds: secs,
+                        mode: SeekMode::Exact,
+                    });
+                    self.pending_seek = Some((secs, now));
                     self.seek_tip_a.out(1.0, now, 0.15);
                 }
             }
@@ -1776,10 +1809,13 @@ impl S {
             Id::None => {
                 if st.has_media() {
                     self.press_video = Some((x, y));
-                } else if !st.fullscreen && !self.sheet_open {
-                    // Start screen background moves the window like the video does.
+                } else if !self.sheet_open && (!st.fullscreen || y < 36.0) {
+                    // Start screen background moves the window; top strip in full screen tears off to windowed mode.
                     self.press_video = Some((x, y));
                 }
+            }
+            Id::TabBg if st.fullscreen && y < 36.0 => {
+                self.press_video = Some((x, y));
             }
             _ => {}
         }
@@ -1796,9 +1832,12 @@ impl S {
         }
         if self.seek_drag {
             self.seek_drag = false;
-            self.scrub(x, st, now, out, true);
-            if self.drag_was_playing {
-                out.push(Command::SetPaused { paused: false });
+            if self.seek_drag_moved {
+                self.seek_drag_moved = false;
+                self.scrub(x, st, now, out, true);
+                if self.drag_was_playing {
+                    out.push(Command::SetPaused { paused: false });
+                }
             }
             self.release(now);
             let still = self.hit_id(x, y) == Id::Seek;
@@ -1821,9 +1860,9 @@ impl S {
         if self.list_drop(now, out) {
             return;
         }
-        if self.press_video.take().is_some() {
+        if let Some((_, py)) = self.press_video.take() {
             self.release(now);
-            if st.has_media() && !self.sheet_open {
+            if st.has_media() && !self.sheet_open && (!st.fullscreen || py >= 36.0) {
                 // Wait 200 ms to tell a click from a double-click.
                 self.pending_click = Some(now + 0.2);
             }
@@ -1842,7 +1881,10 @@ impl S {
             return;
         }
         let id = self.hit_id(x, y);
-        if id == Id::None && !self.sheet_open && (st.has_media() || (st.fullscreen && y < 36.0)) {
+        if (id == Id::None || (id == Id::TabBg && st.fullscreen && y < 36.0))
+            && !self.sheet_open
+            && (st.has_media() || (st.fullscreen && y < 36.0))
+        {
             self.pending_click = None;
             self.press_video = None;
             out.push(Command::ToggleFullscreen);
@@ -1923,6 +1965,7 @@ impl S {
             return;
         }
         let Some(k) = key_from_win32(vk, scan) else { return };
+        self.pending_click = None;
 
         if k == KeyCode::Escape && self.pl_drag.as_ref().map(|d| d.active).unwrap_or(false) {
             self.pl_drag = None;
@@ -2627,9 +2670,11 @@ impl Ui for PlayerUi {
                     }
                     s.vol_drag = false;
                     s.press_video = None;
+                    s.pending_click = None;
                     s.scroll_drag = None;
                     s.slider_drag = None;
                     s.pl_drag = None;
+                    s.release(now);
                 }
             }
         }
@@ -2725,14 +2770,50 @@ mod tests {
     }
 
     #[test]
-    fn volume_keys_send_absolute_volume_within_150() {
+    fn volume_keys_send_absolute_volume_within_200() {
         let (s, k) = (Settings::default(), Keymap::default_keymap());
         let d = data(&s, &k, 1);
         let mut st = playing();
-        st.volume = 148.0;
+        st.volume = 198.0;
         let mut ui = PlayerUi::with_font(None);
         let out = key(&mut ui, 0x26, 0x48, &st, &d, 1.0);
-        assert!(out.contains(&Command::SetVolume { volume: 150.0 }));
+        assert!(out.contains(&Command::SetVolume { volume: 200.0 }));
+    }
+
+    #[test]
+    fn settings_gear_opens_on_first_click_even_over_open_popup_or_update_card() {
+        let (s, k) = (Settings::default(), Keymap::default_keymap());
+        let d = data(&s, &k, 1);
+        let st = playing();
+        let mut ui = PlayerUi::with_font(None);
+        let gear = R::new(820.0, 0.0, 40.0, 36.0);
+        ui.s.hits = vec![Hit { r: gear, id: Id::Gear, focus: true }];
+
+        ui.s.toggle_popup(PopKind::Fit, None, 1.0);
+        assert!(ui.s.pop.is_some());
+        ui.event(UiEvent::MouseDown { x: gear.cx(), y: gear.cy(), button: MouseButton::Left, mods: Modifiers::NONE }, &st, &d, 1.1);
+        ui.event(UiEvent::MouseUp { x: gear.cx(), y: gear.cy(), button: MouseButton::Left, mods: Modifiers::NONE }, &st, &d, 1.15);
+        assert!(ui.s.sheet_open, "Gear must open Settings on the first click even when a popup is open");
+        assert!(ui.s.pop.is_none());
+
+        ui.s.close_sheet(1.2);
+        ui.s.upd_open = true;
+        ui.event(UiEvent::MouseDown { x: gear.cx(), y: gear.cy(), button: MouseButton::Left, mods: Modifiers::NONE }, &st, &d, 1.3);
+        ui.event(UiEvent::MouseUp { x: gear.cx(), y: gear.cy(), button: MouseButton::Left, mods: Modifiers::NONE }, &st, &d, 1.35);
+        assert!(ui.s.sheet_open, "Gear must open Settings on the first click even when the update card is open");
+        assert!(!ui.s.upd_open);
+    }
+
+    #[test]
+    fn fullscreen_top_strip_drag_emits_window_start_drag() {
+        let (s, k) = (Settings::default(), Keymap::default_keymap());
+        let d = data(&s, &k, 1);
+        let mut st = playing();
+        st.fullscreen = true;
+        let mut ui = PlayerUi::with_font(None);
+        ui.event(UiEvent::MouseDown { x: 400.0, y: 12.0, button: MouseButton::Left, mods: Modifiers::NONE }, &st, &d, 1.0);
+        let out = ui.event(UiEvent::MouseMove { x: 400.0, y: 24.0 }, &st, &d, 1.05);
+        assert!(out.contains(&Command::WindowStartDrag), "dragging down from top strip in fullscreen should restore/drag: {out:?}");
     }
 
     #[test]
@@ -3019,5 +3100,70 @@ mod tests {
         d.update = &none;
         ui.s.sync_update(&d, 7.0);
         assert!(!ui.s.upd_open);
+    }
+
+    #[test]
+    fn seekbar_single_click_sends_one_exact_seek_without_pausing_or_double_seeking() {
+        let (s, k) = (Settings::default(), Keymap::default_keymap());
+        let d = data(&s, &k, 1);
+        let st = playing(); // duration = 100.0, paused = false
+        let mut ui = PlayerUi::with_font(None);
+
+        let bar = R::new(100.0, 500.0, 400.0, 20.0);
+        ui.s.seek_geom = Some((100.0, 500.0, 510.0));
+        ui.s.hits = vec![Hit { r: bar, id: Id::Seek, focus: false }];
+
+        // Single click at 50% (x = 300): must emit ONLY ONE Exact seek and NO pause/keyframe.
+        let keep = |cmds: Vec<Command>| -> Vec<Command> {
+            cmds.into_iter().filter(|c| !matches!(c, Command::SetSubMargin { .. })).collect()
+        };
+        let down = keep(ui.event(
+            UiEvent::MouseDown { x: 300.0, y: 510.0, button: MouseButton::Left, mods: Modifiers::NONE },
+            &st,
+            &d,
+            1.0,
+        ));
+        assert_eq!(down, vec![Command::SeekAbs { seconds: 50.0, mode: SeekMode::Exact }]);
+
+        // Tiny 2px hand jitter on release must NOT trigger a drag or second seek.
+        let mv = keep(ui.event(UiEvent::MouseMove { x: 302.0, y: 510.0 }, &st, &d, 1.04));
+        assert!(mv.is_empty());
+        let up = keep(ui.event(
+            UiEvent::MouseUp { x: 302.0, y: 510.0, button: MouseButton::Left, mods: Modifiers::NONE },
+            &st,
+            &d,
+            1.06,
+        ));
+        assert!(up.is_empty());
+
+        // Real drag (> 4px) pauses, scrubs with Keyframe, then finishes with Exact + resume.
+        let d2 = keep(ui.event(
+            UiEvent::MouseDown { x: 200.0, y: 510.0, button: MouseButton::Left, mods: Modifiers::NONE },
+            &st,
+            &d,
+            2.0,
+        ));
+        assert_eq!(d2, vec![Command::SeekAbs { seconds: 25.0, mode: SeekMode::Exact }]);
+        let m2 = keep(ui.event(UiEvent::MouseMove { x: 300.0, y: 510.0 }, &st, &d, 2.08));
+        assert_eq!(
+            m2,
+            vec![
+                Command::SetPaused { paused: true },
+                Command::SeekAbs { seconds: 50.0, mode: SeekMode::Keyframe },
+            ]
+        );
+        let u2 = keep(ui.event(
+            UiEvent::MouseUp { x: 400.0, y: 510.0, button: MouseButton::Left, mods: Modifiers::NONE },
+            &st,
+            &d,
+            2.15,
+        ));
+        assert_eq!(
+            u2,
+            vec![
+                Command::SeekAbs { seconds: 75.0, mode: SeekMode::Exact },
+                Command::SetPaused { paused: false },
+            ]
+        );
     }
 }

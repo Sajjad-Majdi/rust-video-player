@@ -55,15 +55,16 @@ fn stamp(b: &[u8]) -> Option<(f64, usize)> {
             Some(b',') | Some(b'.') if n >= 2 => {
                 let f = i + 1;
                 let mut e = f;
-                while e < b.len() && b[e].is_ascii_digit() && e - f < 3 {
+                while e < b.len() && b[e].is_ascii_digit() {
                     e += 1;
                 }
                 if e == f {
                     return None;
                 }
-                let frac: f64 = std::str::from_utf8(&b[f..e]).ok()?.parse().ok()?;
+                let use_end = (f + 3).min(e);
+                let frac: f64 = std::str::from_utf8(&b[f..use_end]).ok()?.parse().ok()?;
                 let sec = parts[..n].iter().fold(0.0, |a, p| a * 60.0 + p);
-                return Some((sec + frac / 10f64.powi((e - f) as i32), e));
+                return Some((sec + frac / 10f64.powi((use_end - f) as i32), e));
             }
             _ => return None,
         }
@@ -210,7 +211,8 @@ impl SubFile {
     }
 
     fn format(&self, v: f64, old: &[u8]) -> String {
-        let ms = (v.max(0.0) * 1000.0).round() as u64;
+        let clamped = if v.is_finite() { v.max(0.0) } else { 0.0 };
+        let ms = (clamped * 1000.0).round() as u64;
         match self.style {
             Style::Ass => {
                 let cs = (ms + 5) / 10;

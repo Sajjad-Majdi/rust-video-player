@@ -13,8 +13,9 @@ use std::thread;
 use rust_video_player::core::command::{clamp_speed, clamp_volume};
 use rust_video_player::core::keymap::Modifiers;
 use rust_video_player::core::paths::{
-    data_dir, display_title, is_video_path, normalize_path_key, prune_cache_dir, shader_cache_dir, subtitle_cache_dir, write_atomic,
-    AUDIO_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS,
+    data_dir, display_title, is_audio_path, is_subtitle_path, is_video_path, normalize_path_key,
+    prune_cache_dir, shader_cache_dir, subtitle_cache_dir, write_atomic, AUDIO_EXTENSIONS,
+    SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS,
 };
 use rust_video_player::core::playlist::natural_cmp_ci;
 use rust_video_player::core::subtitles::{
@@ -79,7 +80,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE,
     SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT,
     WINDOW_EX_STYLE, SET_WINDOW_POS_FLAGS,
-    WM_ACTIVATE, WM_APP, WM_APPCOMMAND, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
+    WM_ACTIVATE, WM_APP, WM_APPCOMMAND, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA,
+    WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE,
@@ -89,7 +91,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::engine::ffi::{LoadError, MpvApi};
-use crate::engine::{EngineError, EngineEvent, MpvEngine, VideoFit};
+use crate::engine::{EngineError, EngineEvent, MpvEngine};
 use crate::pipe::{PipeCommand, PipeServer};
 use crate::registry;
 use crate::subs::providers::{normalize_iso_lang, normalize_langs};
@@ -236,20 +238,19 @@ struct App {
     pressed_nc_button: Option<u32>,
     last_paint: PaintResult,
     dirty: bool,
-    wake_timer_armed: bool,
+    wake_timer_target: Option<f64>,
     sleep_inhibited: bool,
     quit_requested: bool,
 
     scan_queue: Arc<Mutex<VecDeque<ScanResult>>>,
     /// External subtitles found by the scan that mpv did not accept yet (it was between two files).
     pending_subs: Vec<(DiscoveredSubtitle, PreparedSubtitle)>,
+    explicit_sub_for_open: Option<PathBuf>,
     pending_audio: Vec<(PathBuf, Option<String>)>,
     /// Online results of this film that are on the disk already.
     downloaded: std::collections::HashMap<String, PathBuf>,
     /// Lines the UI draws: bottom, top.
     sub_text: [String; 2],
-    /// Fill, stretch, original: 0..1, the rest is "fit".
-    fit: [f32; 3],
     modal_depth: u32,
     settings_dirty: bool,
     pending_commands: VecDeque<Command>,
@@ -445,20 +446,28 @@ impl App {
     fn sync_wake_timer(&mut self, wake_at: Option<f64>, now: f64) {
         match wake_at {
             Some(target) => {
+                // Keep the already-armed timer if it will fire at or before `target` (within 5 ms)
+                // and is either matching `target` or due within 50 ms, so 90-360 Hz VSync paints
+                // never starve WM_TIMER by resetting it every frame.
+                if let Some(armed) = self.wake_timer_target {
+                    if armed <= target + 0.005 && (armed >= target - 0.005 || armed <= now + 0.050) {
+                        return;
+                    }
+                }
                 let delay_ms = ((target - now).max(0.001) * 1000.0)
                     .ceil()
                     .clamp(1.0, 3_600_000.0) as u32;
                 unsafe {
                     let _ = SetTimer(Some(self.hwnd), TIMER_UI_WAKE, delay_ms, None);
                 }
-                self.wake_timer_armed = true;
+                self.wake_timer_target = Some(target);
             }
             None => {
-                if self.wake_timer_armed {
+                if self.wake_timer_target.is_some() {
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), TIMER_UI_WAKE);
                     }
-                    self.wake_timer_armed = false;
+                    self.wake_timer_target = None;
                 }
             }
         }
@@ -505,9 +514,9 @@ impl App {
 
     fn update_window_title(&self) {
         let title = if self.state.title.is_empty() {
-            "Rust Video Player".to_string()
+            "RPlayer".to_string()
         } else {
-            format!("{} - Rust Video Player", self.state.title)
+            format!("{} - RPlayer", self.state.title)
         };
         let wide = to_wide_null(&title);
         unsafe {
@@ -561,7 +570,7 @@ impl App {
     }
 
     fn save_current_resume(&mut self, flush_disk: bool) {
-        if !self.settings_store.get().remember_position {
+        if !self.settings_store.get().remember_position || self.state.eof_reached {
             return;
         }
         let Some(ref path) = self.current_file else {
@@ -583,6 +592,47 @@ impl App {
     }
 
     fn open_file(&mut self, input_path: PathBuf) {
+        if is_subtitle_path(&input_path) {
+            if self.current_file.is_some() {
+                let _ = self.add_sub_file_in(SubSlot::Bottom, input_path);
+                return;
+            }
+            if let Some(video) = matching_video_for_subtitle(&input_path) {
+                self.open_file_with_opts(video, None, false, false);
+                let cache_dir = subtitle_cache_dir(&self.data_root);
+                if let Ok(prep) = prepare_utf8_subtitle_file(&input_path, &cache_dir) {
+                    let sub_stem = input_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                    let video_stem = self
+                        .current_file
+                        .as_deref()
+                        .and_then(|p| p.file_stem())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    let language = detect_language_from_filename(sub_stem, video_stem);
+                    let title = input_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let disc = DiscoveredSubtitle {
+                        path: input_path.clone(),
+                        language,
+                        title,
+                        is_exact_match: true,
+                    };
+                    self.explicit_sub_for_open = Some(input_path);
+                    self.pending_subs.insert(0, (disc, prep));
+                }
+                return;
+            }
+            self.state.error = Some("No matching video found next to this subtitle.".into());
+            self.notify_state_changed();
+            return;
+        }
+        if is_audio_path(&input_path) && self.current_file.is_some() {
+            let _ = self.add_audio_file(input_path);
+            return;
+        }
         self.open_file_with_opts(input_path, None, false, false);
     }
 
@@ -594,6 +644,7 @@ impl App {
         from_after_update: bool,
     ) {
         self.pending_subs.clear();
+        self.explicit_sub_for_open = None;
         self.pending_audio.clear();
         self.sub_text = Default::default();
         // Support dropping or passing a folder: open its first video (saved order if any, else natural).
@@ -722,7 +773,9 @@ impl App {
     }
 
     fn close_video(&mut self) {
+        self.open_serial = self.open_serial.wrapping_add(1);
         self.pending_subs.clear();
+        self.explicit_sub_for_open = None;
         self.pending_audio.clear();
         self.sub_text = Default::default();
         self.save_current_resume(true);
@@ -798,7 +851,7 @@ impl App {
 
         let mut changed = false;
         for res in items {
-            if res.serial != self.open_serial {
+            if res.serial != self.open_serial || self.current_file.is_none() {
                 continue;
             }
             let saved_order = res
@@ -817,7 +870,21 @@ impl App {
                 .iter()
                 .map(|(d, _)| d.language.clone())
                 .collect();
-            self.pending_subs = res.subtitles;
+            for (disc, prep) in res.subtitles {
+                let key = normalize_path_key(&prep.original_path);
+                let already_pending = self
+                    .pending_subs
+                    .iter()
+                    .any(|(_, p)| normalize_path_key(&p.original_path) == key);
+                let already_loaded = self.state.subtitle_tracks.iter().any(|t| {
+                    t.external_path
+                        .as_deref()
+                        .is_some_and(|p| normalize_path_key(Path::new(p)) == key)
+                });
+                if !already_pending && !already_loaded {
+                    self.pending_subs.push((disc, prep));
+                }
+            }
             self.pending_audio = res.audio;
             self.flush_pending_subs();
             self.scan_done_for_open = true;
@@ -847,10 +914,28 @@ impl App {
         if self.pending_subs.is_empty() {
             return;
         }
-        let pref = self.settings_store.get().preferred_sub_langs.clone();
-        let shown = self.engine.as_mut().and_then(|e| e.shown_sub_lang());
-        let best = choose_external_sub(self.pending_subs.iter().map(|(d, _)| d), &pref, shown.as_ref().map(|l| l.as_deref()))
-            .map(|i| self.pending_subs[i].1.load_path.clone());
+        let explicit_key = self
+            .explicit_sub_for_open
+            .as_deref()
+            .map(normalize_path_key);
+        let best = explicit_key
+            .as_deref()
+            .and_then(|want| {
+                self.pending_subs
+                    .iter()
+                    .find(|(_, p)| normalize_path_key(&p.original_path) == want)
+                    .map(|(_, p)| p.load_path.clone())
+            })
+            .or_else(|| {
+                let pref = self.settings_store.get().preferred_sub_langs.clone();
+                let shown = self.engine.as_mut().and_then(|e| e.shown_sub_lang());
+                choose_external_sub(
+                    self.pending_subs.iter().map(|(d, _)| d),
+                    &pref,
+                    shown.as_ref().map(|l| l.as_deref()),
+                )
+                .map(|i| self.pending_subs[i].1.load_path.clone())
+            });
         let subs = std::mem::take(&mut self.pending_subs);
         let mut failed = Vec::new();
         if let Some(engine) = self.engine.as_mut() {
@@ -861,6 +946,8 @@ impl App {
                     .is_err()
                 {
                     failed.push((disc, prep));
+                } else if explicit_key.as_deref() == Some(normalize_path_key(&prep.original_path).as_str()) {
+                    self.explicit_sub_for_open = None;
                 }
             }
         }
@@ -1335,10 +1422,10 @@ impl App {
                     pending,
                     done,
                 } => {
-                    if done {
+                    if done && notes.is_empty() {
                         self.subs.put_cache(cache_key, CachedSearch { hits: hits.clone(), notes: notes.clone() });
                     }
-                    if serial != self.open_serial {
+                    if serial != self.open_serial || self.current_file.is_none() {
                         continue;
                     }
                     if quiet && self.manual_search_started_for_open {
@@ -1874,7 +1961,6 @@ impl App {
                 }
                 EngineEvent::VideoSize(sz) => {
                     self.state.video_size = sz;
-                    self.sync_video_fit();
                     if self.pending_fit_to_video {
                         if let Some(v) = sz {
                             if v.width > 0 && v.height > 0 {
@@ -2266,13 +2352,6 @@ impl App {
         self.save_settings_now();
     }
 
-    fn sync_video_fit(&mut self) {
-        let window = self.ui_host.as_ref().map(|u| u.size_px()).unwrap_or((1280, 720));
-        if let (Some(engine), Some(v)) = (self.engine.as_mut(), self.state.video_size) {
-            engine.set_video_fit(VideoFit::new(self.fit, window, (v.width, v.height)));
-        }
-    }
-
     /// Subtitles drawn by the engine stay above the control bar, and keep the distance from the settings.
     fn sync_sub_margin(&mut self) {
         let h = self.ui_host.as_ref().map(|u| u.size_px().1).unwrap_or(720);
@@ -2305,7 +2384,6 @@ impl App {
         }
         if !same {
             self.sync_sub_margin();
-            self.sync_video_fit();
         }
 
         if !self.state.fullscreen && unsafe { !IsZoomed(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() } {
@@ -2710,9 +2788,6 @@ impl App {
                 }
                 if paused {
                     self.save_current_resume(true);
-                    if self.maybe_install_ready_update() {
-                        return;
-                    }
                 }
                 self.update_sleep_inhibition();
                 self.notify_state_changed();
@@ -2876,10 +2951,6 @@ impl App {
                 self.sync_playlist_state();
                 self.notify_state_changed();
             }
-            Command::SetVideoFit { fill, stretch, original } => {
-                self.fit = [fill, stretch, original];
-                self.sync_video_fit();
-            }
             Command::SetSubMargin { margin_px } => {
                 if self.state.sub_margin_px != margin_px {
                     self.state.sub_margin_px = margin_px;
@@ -2939,6 +3010,12 @@ impl App {
                 self.open_app_folder();
             }
             Command::SubsSearch => {
+                if let Some(ref vp) = self.current_file.clone() {
+                    let langs = normalize_langs(&self.settings_store.get().preferred_sub_langs);
+                    if !self.online.notes.is_empty() || matches!(self.online.search, SearchState::Failed(_)) {
+                        self.subs.invalidate_cache(vp, &langs);
+                    }
+                }
                 self.start_online_search(false);
             }
             Command::SubsDownload { index, slot } => {
@@ -3101,7 +3178,7 @@ pub fn run(
         init_fullscreen = a.fullscreen;
     }
     let main_class_w = to_wide_null(MAIN_WINDOW_CLASS);
-    let title_w = to_wide_null("Rust Video Player");
+    let title_w = to_wide_null("RPlayer");
 
     let hwnd = match unsafe {
         CreateWindowExW(
@@ -3251,15 +3328,15 @@ pub fn run(
         pressed_nc_button: None,
         last_paint: PaintResult::default(),
         dirty: true,
-        wake_timer_armed: false,
+        wake_timer_target: None,
         sleep_inhibited: false,
         quit_requested: false,
         scan_queue: Arc::new(Mutex::new(VecDeque::new())),
         pending_subs: Vec::new(),
+        explicit_sub_for_open: None,
         pending_audio: Vec::new(),
         downloaded: Default::default(),
         sub_text: Default::default(),
-        fit: [0.0; 3],
         modal_depth: 0,
         settings_dirty: false,
         pending_commands: VecDeque::new(),
@@ -3484,15 +3561,48 @@ fn drain_pending_commands(app_ptr: *const RefCell<App>) {
                 unsafe { (*app_ptr).borrow_mut() }.set_fullscreen(next);
             }
             Command::WindowStartDrag => {
-                let (hwnd, can_drag) = {
+                let (hwnd, hidden, was_fullscreen) = {
                     let app = unsafe { (*app_ptr).borrow() };
-                    (app.hwnd, !app.state.fullscreen && !app.hidden)
+                    (app.hwnd, app.hidden, app.state.fullscreen)
                 };
-                if can_drag {
+                if !hidden {
+                    let mut pt = POINT::default();
                     unsafe {
                         let _ = ReleaseCapture();
-                        // the real cursor point, so a drag from a maximized window restores under the pointer
-                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                    }
+                    if was_fullscreen {
+                        // Dragging down from the top strip in full screen restores the window cleanly
+                        // under the pointer and continues a native move drag, just like Windows Explorer/Chrome.
+                        let mon = monitor_full_rect_for_hwnd(hwnd);
+                        let work = monitor_work_rect_for_hwnd(hwnd);
+                        let ratio = ((pt.x - mon.left) as f32 / (mon.right - mon.left).max(1) as f32)
+                            .clamp(0.15, 0.85);
+                        let dpi = unsafe { (*app_ptr).borrow() }.dpi();
+                        unsafe { (*app_ptr).borrow_mut() }.set_fullscreen(false);
+                        let mut wr = RECT::default();
+                        if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() {
+                            let w = (wr.right - wr.left).max(1);
+                            let new_x = pt.x - (w as f32 * ratio).round() as i32;
+                            let new_y = (pt.y - (18.0 * dpi / 96.0).round() as i32).max(work.top);
+                            unsafe {
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    None,
+                                    new_x,
+                                    new_y,
+                                    0,
+                                    0,
+                                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                                );
+                            }
+                            let mut cur = RECT::default();
+                            if unsafe { GetWindowRect(hwnd, &mut cur) }.is_ok() {
+                                unsafe { (*app_ptr).borrow_mut() }.last_normal_rect = cur;
+                            }
+                        }
+                    }
+                    unsafe {
                         let _ = GetCursorPos(&mut pt);
                         let lp = ((pt.x as u16 as u32) | ((pt.y as u16 as u32) << 16)) as isize;
                         SendMessageW(
@@ -3934,12 +4044,16 @@ unsafe extern "system" fn main_wnd_proc(
                 WM_RBUTTONUP => MouseButton::Right,
                 _ => MouseButton::Middle,
             };
-            let _ = ReleaseCapture();
             if let Ok(mut app) = (*ptr).try_borrow_mut() {
                 let x = app.px_to_dip((lparam.0 & 0xFFFF) as i16 as i32);
                 let y = app.px_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
                 let mods = current_modifiers();
                 app.dispatch_ui_event(UiEvent::MouseUp { x, y, button, mods });
+            }
+            // Only release mouse capture when no mouse button remains held (MK_LBUTTON|MK_RBUTTON|MK_MBUTTON = 0x13),
+            // and AFTER MouseUp so synchronous WM_CAPTURECHANGED cannot cancel the click activation.
+            if (wparam.0 & 0x13) == 0 {
+                let _ = ReleaseCapture();
             }
             LRESULT(0)
         }
@@ -3950,12 +4064,24 @@ unsafe extern "system" fn main_wnd_proc(
                 WM_RBUTTONDBLCLK => MouseButton::Right,
                 _ => MouseButton::Middle,
             };
+            SetCapture(hwnd);
             if let Ok(mut app) = (*ptr).try_borrow_mut() {
                 let x = app.px_to_dip((lparam.0 & 0xFFFF) as i16 as i32);
                 let y = app.px_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
                 app.dispatch_ui_event(UiEvent::DoubleClick { x, y, button });
             }
             LRESULT(0)
+        }
+
+        WM_CANCELMODE | WM_CAPTURECHANGED => {
+            if msg == WM_CANCELMODE {
+                let _ = ReleaseCapture();
+            }
+            if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                app.pressed_nc_button = None;
+                app.dispatch_ui_event(UiEvent::FocusChanged { focused: false });
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
 
         WM_MOUSEWHEEL => {
@@ -4065,7 +4191,7 @@ unsafe extern "system" fn main_wnd_proc(
             if wparam.0 == TIMER_UI_WAKE {
                 let _ = KillTimer(Some(hwnd), TIMER_UI_WAKE);
                 if let Ok(mut app) = (*ptr).try_borrow_mut() {
-                    app.wake_timer_armed = false;
+                    app.wake_timer_target = None;
                     app.dispatch_ui_event(UiEvent::Tick);
                 } else {
                     let _ = SetTimer(Some(hwnd), TIMER_UI_WAKE, 1, None); // App busy: tick again soon
@@ -4985,4 +5111,41 @@ unsafe fn release_stg_medium(stg: *mut StgMedium) {
         let func: FnRelease = std::mem::transmute_copy(&fp);
         func(stg);
     }
+}
+
+/// Find the video next to a subtitle opened directly from Explorer (e.g. `Movie.fa.srt` -> `Movie.mkv`).
+fn matching_video_for_subtitle(sub_path: &Path) -> Option<PathBuf> {
+    let dir = sub_path.parent()?;
+    let sub_stem = sub_path.file_stem()?.to_str()?.to_ascii_lowercase();
+    let rd = fs::read_dir(dir).ok()?;
+    let mut videos: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_video_path(p))
+        .collect();
+    videos.sort_by(|a, b| natural_cmp_ci(&a.to_string_lossy(), &b.to_string_lossy()));
+
+    let mut best: Option<(usize, PathBuf)> = None;
+    for v in &videos {
+        let Some(v_stem) = v.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let vl = v_stem.to_ascii_lowercase();
+        let matches = sub_stem == vl
+            || (sub_stem.starts_with(&vl)
+                && matches!(
+                    sub_stem.as_bytes().get(vl.len()),
+                    Some(b'.' | b'_' | b'-' | b' ')
+                ));
+        if matches && best.as_ref().is_none_or(|(len, _)| vl.len() > *len) {
+            best = Some((vl.len(), v.clone()));
+        }
+    }
+    if let Some((_, p)) = best {
+        return Some(p);
+    }
+    if videos.len() == 1 {
+        return videos.into_iter().next();
+    }
+    None
 }

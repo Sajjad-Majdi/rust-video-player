@@ -60,18 +60,56 @@ pub fn backup_path_for(sub_path: &Path, data_dir: &Path) -> PathBuf {
     data_dir.join("subs").join("backup").join(format!("{hash:016x}.bak"))
 }
 
+fn synced_marker_for(sub_path: &Path, data_dir: &Path) -> PathBuf {
+    let key = normalize_path_key(sub_path);
+    let hash = fnv1a_64(key.as_bytes());
+    data_dir.join("subs").join("backup").join(format!("{hash:016x}.sig"))
+}
+
+/// True only if the subtitle currently on disk is still the exact synced output we wrote.
+/// If the user replaced or edited the file externally, a stale backup must never overwrite it.
+fn backup_matches_current(sub_path: &Path, current_bytes: &[u8], data_dir: &Path) -> bool {
+    let bak = backup_path_for(sub_path, data_dir);
+    if !bak.is_file() {
+        return false;
+    }
+    let marker = synced_marker_for(sub_path, data_dir);
+    let Ok(sig) = fs::read_to_string(&marker) else {
+        return false;
+    };
+    sig.trim() == format!("{:016x}", fnv1a_64(current_bytes))
+}
+
 pub fn has_backup(sub_path: &Path, data_dir: &Path) -> bool {
-    backup_path_for(sub_path, data_dir).is_file()
+    let Ok(cur) = fs::read(sub_path) else {
+        return false;
+    };
+    backup_matches_current(sub_path, &cur, data_dir)
 }
 
 /// Restore the original subtitle bytes from backup and remove the backup file.
 pub fn restore_backup(sub_path: &Path, data_dir: &Path) -> Result<(), String> {
     let bak = backup_path_for(sub_path, data_dir);
+    let marker = synced_marker_for(sub_path, data_dir);
+    if !bak.is_file() {
+        return Err("No backup is available for this subtitle.".to_string());
+    }
+    let current = fs::read(sub_path)
+        .map_err(|_| "Could not read the current subtitle file.".to_string())?;
+    if !backup_matches_current(sub_path, &current, data_dir) {
+        let _ = fs::remove_file(&bak);
+        let _ = fs::remove_file(&marker);
+        return Err(
+            "This subtitle was changed after syncing, so the old backup can no longer be restored."
+                .to_string(),
+        );
+    }
     let bytes = fs::read(&bak)
         .map_err(|_| "No backup is available for this subtitle.".to_string())?;
     write_atomic(sub_path, &bytes)
         .map_err(|_| "Could not restore the subtitle file.".to_string())?;
     let _ = fs::remove_file(&bak);
+    let _ = fs::remove_file(&marker);
     Ok(())
 }
 
@@ -125,12 +163,16 @@ pub fn run_auto_sync(
         return Err(SyncError::Cancelled);
     }
 
-    // Start from the original backup when re-syncing an already synced file.
+    // Start from the original backup only when re-syncing our own previous output;
+    // if the user replaced the subtitle on disk with a new file, treat the new file as the original.
     let bak_path = backup_path_for(sub_path, data_dir);
-    let source_bytes = if bak_path.is_file() {
-        fs::read(&bak_path).map_err(|_| SyncError::Failed("Could not read the subtitle file.".into()))?
+    let disk_bytes =
+        fs::read(sub_path).map_err(|_| SyncError::Failed("Could not read the subtitle file.".into()))?;
+    let reusing_backup = backup_matches_current(sub_path, &disk_bytes, data_dir);
+    let source_bytes = if reusing_backup {
+        fs::read(&bak_path).unwrap_or(disk_bytes)
     } else {
-        fs::read(sub_path).map_err(|_| SyncError::Failed("Could not read the subtitle file.".into()))?
+        disk_bytes
     };
 
     let sub_file = parse_sub(&source_bytes).map_err(SyncError::Failed)?;
@@ -176,19 +218,24 @@ pub fn run_auto_sync(
     }
 
     // A few tenths are the habit of whoever timed it (and of this measurement), not a mistake: leave the file alone.
-    if res.splits == 0 && res.fps_ratio == 1.0 && res.shift.abs() < IN_TIME_S && !bak_path.is_file() {
+    if res.splits == 0 && res.fps_ratio == 1.0 && res.shift.abs() < IN_TIME_S && !reusing_backup {
         return Ok(SyncDone { summary: "Already in time".into(), shift: 0.0, fps_ratio: 1.0, splits: 0, confidence: res.confidence });
     }
 
-    // Back up the original bytes once (never overwrite an existing backup).
-    if !bak_path.is_file() {
+    // Back up the original bytes (or refresh backup if the user put a new file at the same path).
+    if !reusing_backup {
         write_atomic(&bak_path, &source_bytes)
             .map_err(|_| SyncError::Failed("Could not back up the subtitle file.".into()))?;
     }
 
     let rewritten = sub_file.rewrite(&res.times);
+    if cancel.load(Ordering::Acquire) {
+        return Err(SyncError::Cancelled);
+    }
     write_atomic(sub_path, &rewritten)
         .map_err(|_| SyncError::Failed("Could not write the synced subtitle file.".into()))?;
+    let sig = format!("{:016x}", fnv1a_64(&rewritten));
+    let _ = write_atomic(&synced_marker_for(sub_path, data_dir), sig.as_bytes());
 
     let summary = format_summary(&res);
     Ok(SyncDone {
@@ -316,8 +363,9 @@ fn extract_via_named_pipe(
         on_progress,
     );
 
-    // If mpv failed before connecting to the pipe, unblock ConnectNamedPipe with a dummy open.
-    if !connected.load(Ordering::Acquire) {
+    // Snapshot whether mpv actually connected BEFORE our dummy unblock flips `connected` to true.
+    let mpv_connected = connected.load(Ordering::Acquire);
+    if !mpv_connected {
         let _ = unblock_named_pipe(&wide);
     }
 
@@ -331,8 +379,8 @@ fn extract_via_named_pipe(
                 return Err(PipeExtractErr::Cancelled);
             }
             if vad.bins() < 50 {
-                // If pipe produced no audio at all, try temp file fallback once before failing.
-                if !connected.load(Ordering::Acquire) {
+                // If mpv never connected to the pipe, try temp file fallback once before failing.
+                if !mpv_connected {
                     return Err(PipeExtractErr::UseFallback);
                 }
                 return Err(PipeExtractErr::Failed(

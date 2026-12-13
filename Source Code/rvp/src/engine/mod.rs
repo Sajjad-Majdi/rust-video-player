@@ -15,9 +15,9 @@ use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 const DRIVE_REMOTE_TYPE: u32 = 4;
-const REPLY_SEEK: u64 = 0x5EED_0001;
+const REPLY_SEEK_MASK: u64 = 0x5EED_0000_0000_0000;
 const REPLY_LOAD_MASK: u64 = 0x4C4F_0000_0000_0000;
-const REPLY_LOAD_GEN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+const REPLY_GEN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 use crate::core::command::{clamp_speed, clamp_volume, SeekMode, SubSlot};
 use crate::core::paths::normalize_path_key;
@@ -124,6 +124,20 @@ unsafe extern "C" fn wakeup_trampoline(ctx: *mut c_void) {
 
 /// Safe wrapper over a dynamically loaded `libmpv-2.dll` instance.
 /// Safe to construct on a background boot thread and transfer ownership to the UI thread.
+#[derive(Debug, Clone, Copy)]
+enum PendingSeek {
+    Abs(f64, SeekMode),
+    Rel(f64, SeekMode),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadBarrier {
+    Stopped,
+    WaitingReply(u64),
+    WaitingStart,
+    Ready,
+}
+
 pub struct MpvEngine {
     handle: *mut mpv_handle,
     video_w: Option<u32>,
@@ -135,12 +149,17 @@ pub struct MpvEngine {
     sub_text: [String; 2],
     sub_plain: [bool; 2],
     applied: Settings,
-    fit: Option<VideoFit>,
+    fit_mode: VideoFitMode,
+    ambient_wanted: bool,
+    ambient_active: bool,
+    ambient_shader_path: Option<PathBuf>,
     /// The video output was opened before the first file; let it go again with the last one.
     vo_preopened: bool,
     seek_in_flight: bool,
-    pending_seek: Option<(f64, SeekMode)>,
+    pending_seek: Option<PendingSeek>,
+    seek_gen: u64,
     load_gen: u64,
+    load_barrier: LoadBarrier,
     /// Maps normalized transcoded cache paths back to the user's original subtitle path.
     external_sub_origins: HashMap<String, String>,
     /// Maps normalized original subtitle paths to their active UTF-8 transcoded cache paths.
@@ -200,6 +219,11 @@ impl MpvEngine {
             pending: AtomicBool::new(false),
         });
 
+        let ambient_shader_path = write_ambient_shader(shader_cache);
+        let fit_mode = VideoFitMode::from_setting(&settings.video_fit);
+        let ambient_wanted = settings.ambient_bars;
+        let ambient_active = ambient_wanted && fit_mode == VideoFitMode::Fit && ambient_shader_path.is_some();
+
         let mut engine = Self {
             handle,
             video_w: None,
@@ -210,11 +234,16 @@ impl MpvEngine {
             sub_text: Default::default(),
             sub_plain: [true; 2],
             applied: settings.clone(),
-            fit: None,
+            fit_mode,
+            ambient_wanted,
+            ambient_active,
+            ambient_shader_path,
             vo_preopened: preopen_vo,
             seek_in_flight: false,
             pending_seek: None,
+            seek_gen: 0,
             load_gen: 0,
+            load_barrier: LoadBarrier::Stopped,
             external_sub_origins: HashMap::new(),
             external_sub_caches: HashMap::new(),
             wakeup_ctx,
@@ -232,6 +261,13 @@ impl MpvEngine {
         let vol = format!("{:.0}", clamp_volume(settings.volume));
         let mute = if settings.muted { "yes" } else { "no" };
         let force_win = if preopen_vo { "immediate" } else { "no" };
+        let (keepaspect, panscan, video_unscaled) = if engine.ambient_active {
+            (false, 0.0, "no")
+        } else {
+            engine.fit_mode.mpv_props()
+        };
+        let keepaspect_str = if keepaspect { "yes" } else { "no" };
+        let panscan_str = if panscan > 0.5 { "1" } else { "0" };
 
         let init_options: &[(&str, &str)] = &[
             ("wid", &wid_str),
@@ -241,6 +277,9 @@ impl MpvEngine {
             ("icc-profile-auto", "no"),
             ("d3d11-exclusive-fs", "no"),
             ("hwdec", hwdec),
+            ("keepaspect", keepaspect_str),
+            ("panscan", panscan_str),
+            ("video-unscaled", video_unscaled),
             ("keep-open", "yes"),
             ("idle", "yes"),
             ("config", "no"),
@@ -278,10 +317,10 @@ impl MpvEngine {
             ("secondary-sub-scale", "1.0"),
             ("secondary-sub-ass-override", "strip"),
             ("screenshot-format", "png"),
-            ("volume-max", "150"),
+            ("volume-max", "200"),
             ("volume", &vol),
             ("mute", mute),
-            ("audio-client-name", "Rust Video Player"),
+            ("audio-client-name", "RPlayer"),
         ];
 
         for &(k, v) in init_options {
@@ -295,6 +334,12 @@ impl MpvEngine {
                 let dir_str = dir.to_string_lossy();
                 let _ = engine.set_option_str("gpu-shader-cache", "yes");
                 let _ = engine.set_option_str("gpu-shader-cache-dir", &dir_str);
+            }
+        }
+        if engine.ambient_active {
+            if let Some(ref p) = engine.ambient_shader_path {
+                let s = p.to_string_lossy().into_owned();
+                let _ = engine.set_option_str("glsl-shaders", &s);
             }
         }
 
@@ -366,7 +411,9 @@ impl MpvEngine {
         self.video_rotate = 0;
         self.seek_in_flight = false;
         self.pending_seek = None;
+        self.seek_gen = self.seek_gen.wrapping_add(1);
         self.load_gen = self.load_gen.wrapping_add(1);
+        self.load_barrier = LoadBarrier::WaitingReply(self.load_gen & REPLY_GEN_MASK);
 
         let remote = is_network_path(path);
         if remote != self.last_remote_cache {
@@ -395,7 +442,7 @@ impl MpvEngine {
         self.set_paused(start_paused);
 
         let path_str = path.to_string_lossy();
-        let reply_id = REPLY_LOAD_MASK | (self.load_gen & REPLY_LOAD_GEN_MASK);
+        let reply_id = REPLY_LOAD_MASK | (self.load_gen & REPLY_GEN_MASK);
         self.command_async(reply_id, &["loadfile", &path_str, "replace"])
             .map_err(map_mpv_error)
     }
@@ -409,6 +456,8 @@ impl MpvEngine {
         self.video_rotate = 0;
         self.seek_in_flight = false;
         self.pending_seek = None;
+        self.seek_gen = self.seek_gen.wrapping_add(1);
+        self.load_barrier = LoadBarrier::Stopped;
         let _ = self.set_property_str_async("start", "none");
         let _ = self.set_property_str_async("secondary-sid", "no");
         let _ = self.set_property_double_async("sub-delay", 0.0);
@@ -427,36 +476,49 @@ impl MpvEngine {
         let sec = seconds.max(0.0);
         if self.seek_in_flight {
             // Coalesce while mpv is still executing the previous seek: keep only the newest target.
-            self.pending_seek = Some((sec, mode));
+            self.pending_seek = Some(PendingSeek::Abs(sec, mode));
             return;
         }
-        self.send_seek_abs_async(sec, mode);
-    }
-
-    fn send_seek_abs_async(&mut self, seconds: f64, mode: SeekMode) {
-        let target = format!("{seconds:.3}");
-        let flags = match mode {
-            SeekMode::Exact => "absolute+exact",
-            SeekMode::Keyframe => "absolute+keyframes",
-        };
-        if self
-            .command_async(REPLY_SEEK, &["seek", &target, flags])
-            .is_ok()
-        {
-            self.seek_in_flight = true;
-        }
+        self.send_seek_async(PendingSeek::Abs(sec, mode));
     }
 
     pub fn seek_rel(&mut self, seconds: f64, mode: SeekMode) {
         if !seconds.is_finite() {
             return;
         }
-        let delta = format!("{seconds:.3}");
-        let flags = match mode {
-            SeekMode::Exact => "relative+exact",
-            SeekMode::Keyframe => "relative+keyframes",
+        if self.seek_in_flight {
+            self.pending_seek = Some(match self.pending_seek {
+                Some(PendingSeek::Abs(sec, _)) => PendingSeek::Abs((sec + seconds).max(0.0), mode),
+                Some(PendingSeek::Rel(acc, _)) => PendingSeek::Rel(acc + seconds, mode),
+                None => PendingSeek::Rel(seconds, mode),
+            });
+            return;
+        }
+        self.send_seek_async(PendingSeek::Rel(seconds, mode));
+    }
+
+    fn send_seek_async(&mut self, seek: PendingSeek) {
+        let (target, flags) = match seek {
+            PendingSeek::Abs(sec, mode) => (
+                format!("{sec:.3}"),
+                match mode {
+                    SeekMode::Exact => "absolute+exact",
+                    SeekMode::Keyframe => "absolute+keyframes",
+                },
+            ),
+            PendingSeek::Rel(delta, mode) => (
+                format!("{delta:.3}"),
+                match mode {
+                    SeekMode::Exact => "relative+exact",
+                    SeekMode::Keyframe => "relative+keyframes",
+                },
+            ),
         };
-        let _ = self.command_async(0, &["seek", &delta, flags]);
+        self.seek_gen = self.seek_gen.wrapping_add(1);
+        let reply_id = REPLY_SEEK_MASK | (self.seek_gen & REPLY_GEN_MASK);
+        if self.command_async(reply_id, &["seek", &target, flags]).is_ok() {
+            self.seek_in_flight = true;
+        }
     }
 
     pub fn frame_step(&mut self, forward: bool) {
@@ -641,20 +703,65 @@ impl MpvEngine {
         Ok(())
     }
 
-    pub fn set_video_fit(&mut self, f: VideoFit) {
-        if self.fit == Some(f) {
+    fn apply_video_presentation(&mut self, mode: VideoFitMode, ambient_wanted: bool) {
+        let rotated = self.video_rotate.rem_euclid(180) == 90;
+        let want_ambient =
+            ambient_wanted && mode == VideoFitMode::Fit && !rotated && self.ambient_shader_path.is_some();
+
+        if self.fit_mode == mode && self.ambient_wanted == ambient_wanted && self.ambient_active == want_ambient {
             return;
         }
-        // mpv ignores the other four while the shape is free, so the switch between the two happens with no jump.
-        if f.keep_shape {
-            for (k, v) in [("panscan", f.panscan), ("video-zoom", f.zoom), ("video-scale-x", f.scale_x), ("video-scale-y", f.scale_y)] {
-                let _ = self.set_property_double_async(k, v);
+
+        let old_props = if self.ambient_active {
+            (false, 0.0, "no")
+        } else {
+            self.fit_mode.mpv_props()
+        };
+        let new_props = if want_ambient {
+            (false, 0.0, "no")
+        } else {
+            mode.mpv_props()
+        };
+        let (old_ka, old_ps, old_unscaled) = old_props;
+        let (new_ka, new_ps, new_unscaled) = new_props;
+
+        // Order shader + keepaspect updates so mpv never renders an intermediate stretched frame:
+        // - Turning ambient ON: load the shader BEFORE turning keepaspect off (while keepaspect=yes the shader is a no-op).
+        // - Turning ambient OFF: restore keepaspect/panscan/unscaled FIRST, then clear the shader.
+        if want_ambient && !self.ambient_active {
+            if let Some(ref p) = self.ambient_shader_path {
+                let s = p.to_string_lossy().into_owned();
+                let _ = self.set_property_str_async("glsl-shaders", &s);
             }
         }
-        if self.fit.map(|o| o.keep_shape) != Some(f.keep_shape) {
-            let _ = self.set_property_flag_async("keepaspect", f.keep_shape);
+
+        if old_ka && !new_ka {
+            let _ = self.set_property_flag_async("keepaspect", false);
+            if new_ps != old_ps {
+                let _ = self.set_property_double_async("panscan", new_ps);
+            }
+            if new_unscaled != old_unscaled {
+                let _ = self.set_property_str_async("video-unscaled", new_unscaled);
+            }
+        } else {
+            if new_ps != old_ps {
+                let _ = self.set_property_double_async("panscan", new_ps);
+            }
+            if new_unscaled != old_unscaled {
+                let _ = self.set_property_str_async("video-unscaled", new_unscaled);
+            }
+            if new_ka != old_ka {
+                let _ = self.set_property_flag_async("keepaspect", new_ka);
+            }
         }
-        self.fit = Some(f);
+
+        if !want_ambient && self.ambient_active {
+            let _ = self.set_property_str_async("glsl-shaders", "");
+        }
+
+        self.fit_mode = mode;
+        self.ambient_wanted = ambient_wanted;
+        self.ambient_active = want_ambient;
     }
 
     /// Keep subtitles above the UI control bar by updating `sub-margin-y`.
@@ -698,6 +805,12 @@ impl MpvEngine {
         if old.muted != settings.muted {
             self.set_muted(settings.muted);
         }
+        if old.video_fit != settings.video_fit || old.ambient_bars != settings.ambient_bars {
+            self.apply_video_presentation(
+                VideoFitMode::from_setting(&settings.video_fit),
+                settings.ambient_bars,
+            );
+        }
     }
 
     /// Save the current rendered video frame (including active subtitles) to a PNG file.
@@ -730,38 +843,65 @@ impl MpvEngine {
                     break;
                 }
                 MPV_EVENT_START_FILE => {
-                    out.push(EngineEvent::StartFile);
+                    match self.load_barrier {
+                        LoadBarrier::WaitingStart => {
+                            self.load_barrier = LoadBarrier::Ready;
+                            out.push(EngineEvent::StartFile);
+                        }
+                        LoadBarrier::Ready => {
+                            out.push(EngineEvent::StartFile);
+                        }
+                        LoadBarrier::WaitingReply(_) | LoadBarrier::Stopped => {}
+                    }
                 }
                 MPV_EVENT_FILE_LOADED => {
-                    if std::mem::take(&mut self.vo_preopened) {
-                        let _ = self.set_property_str_async("force-window", "no");
+                    if self.load_barrier == LoadBarrier::Ready {
+                        if std::mem::take(&mut self.vo_preopened) {
+                            let _ = self.set_property_str_async("force-window", "no");
+                        }
+                        out.push(EngineEvent::FileLoaded);
                     }
-                    out.push(EngineEvent::FileLoaded);
                 }
                 MPV_EVENT_PLAYBACK_RESTART => {
-                    out.push(EngineEvent::FirstFrame);
+                    if self.load_barrier == LoadBarrier::Ready {
+                        out.push(EngineEvent::FirstFrame);
+                    }
                 }
                 MPV_EVENT_COMMAND_REPLY => {
-                    if ev.reply_userdata == REPLY_SEEK {
-                        if let Some((sec, mode)) = self.pending_seek.take() {
-                            self.send_seek_abs_async(sec, mode);
-                        } else {
-                            self.seek_in_flight = false;
+                    if (ev.reply_userdata & !REPLY_GEN_MASK) == REPLY_SEEK_MASK {
+                        let gen = ev.reply_userdata & REPLY_GEN_MASK;
+                        if gen == (self.seek_gen & REPLY_GEN_MASK) {
+                            if let Some(next) = self.pending_seek.take() {
+                                self.send_seek_async(next);
+                            } else {
+                                self.seek_in_flight = false;
+                                if self.load_barrier == LoadBarrier::Ready {
+                                    if let Some(pos) = self.get_property_double("time-pos") {
+                                        out.push(EngineEvent::Position(pos));
+                                    }
+                                }
+                            }
                         }
-                    } else if (ev.reply_userdata & REPLY_LOAD_MASK) == REPLY_LOAD_MASK
-                        && ev.error < 0
-                    {
-                        let gen = ev.reply_userdata & REPLY_LOAD_GEN_MASK;
-                        if gen == (self.load_gen & REPLY_LOAD_GEN_MASK) {
-                            out.push(EngineEvent::EndFile {
-                                eof: false,
-                                replaced: false,
-                                error: Some(map_mpv_error(ev.error)),
-                            });
+                    } else if (ev.reply_userdata & !REPLY_GEN_MASK) == REPLY_LOAD_MASK {
+                        let gen = ev.reply_userdata & REPLY_GEN_MASK;
+                        if self.load_barrier == LoadBarrier::WaitingReply(gen) {
+                            if ev.error < 0 {
+                                self.load_barrier = LoadBarrier::Stopped;
+                                out.push(EngineEvent::EndFile {
+                                    eof: false,
+                                    replaced: false,
+                                    error: Some(map_mpv_error(ev.error)),
+                                });
+                            } else {
+                                self.load_barrier = LoadBarrier::WaitingStart;
+                            }
                         }
                     }
                 }
                 MPV_EVENT_END_FILE => {
+                    if self.load_barrier != LoadBarrier::Ready {
+                        continue;
+                    }
                     if !ev.data.is_null() {
                         let end = unsafe { &*(ev.data as *const mpv_event_end_file) };
                         let eof = end.reason == MPV_END_FILE_REASON_EOF;
@@ -803,17 +943,35 @@ impl MpvEngine {
         }
         let prop = unsafe { &*(ev.data as *const mpv_event_property) };
 
+        let file_ready = self.load_barrier == LoadBarrier::Ready;
         match ev.reply_userdata {
-            PROP_TIME_POS => read_prop_double(prop).map(EngineEvent::Position),
-            PROP_DURATION => read_prop_double(prop).map(EngineEvent::Duration),
+            PROP_TIME_POS => {
+                if !file_ready || self.seek_in_flight {
+                    None
+                } else {
+                    read_prop_double(prop).map(EngineEvent::Position)
+                }
+            }
+            PROP_DURATION => file_ready
+                .then(|| read_prop_double(prop).map(EngineEvent::Duration))
+                .flatten(),
             PROP_PAUSE => read_prop_flag(prop).map(EngineEvent::Paused),
-            PROP_PAUSED_FOR_CACHE => read_prop_flag(prop).map(EngineEvent::Buffering),
+            PROP_PAUSED_FOR_CACHE => file_ready
+                .then(|| read_prop_flag(prop).map(EngineEvent::Buffering))
+                .flatten(),
             PROP_VOLUME => read_prop_double(prop).map(|v| EngineEvent::Volume(clamp_volume(v))),
             PROP_MUTE => read_prop_flag(prop).map(EngineEvent::Muted),
             PROP_SPEED => read_prop_double(prop).map(|s| EngineEvent::Speed(clamp_speed(s))),
-            PROP_SUB_DELAY => read_prop_double(prop).map(EngineEvent::SubDelay),
-            PROP_SUB_DELAY_TOP => read_prop_double(prop).map(EngineEvent::SubDelayTop),
+            PROP_SUB_DELAY => file_ready
+                .then(|| read_prop_double(prop).map(EngineEvent::SubDelay))
+                .flatten(),
+            PROP_SUB_DELAY_TOP => file_ready
+                .then(|| read_prop_double(prop).map(EngineEvent::SubDelayTop))
+                .flatten(),
             PROP_SUB_TEXT | PROP_SUB_TEXT_TOP => {
+                if !file_ready {
+                    return None;
+                }
                 let slot = if ev.reply_userdata == PROP_SUB_TEXT { SubSlot::Bottom } else { SubSlot::Top };
                 let text = read_prop_string(prop).unwrap_or_default();
                 let i = slot as usize;
@@ -823,21 +981,40 @@ impl MpvEngine {
                 self.sub_text[i] = text.clone();
                 self.sub_plain[i].then_some(EngineEvent::SubText { slot, text })
             }
-            PROP_EOF_REACHED => read_prop_flag(prop).map(EngineEvent::EofReached),
-            PROP_MEDIA_TITLE => read_prop_string(prop).map(EngineEvent::MediaTitle),
+            PROP_EOF_REACHED => file_ready
+                .then(|| read_prop_flag(prop).map(EngineEvent::EofReached))
+                .flatten(),
+            PROP_MEDIA_TITLE => file_ready
+                .then(|| read_prop_string(prop).map(EngineEvent::MediaTitle))
+                .flatten(),
             PROP_VIDEO_WIDTH => {
+                if !file_ready {
+                    return None;
+                }
                 self.video_w = read_prop_i64(prop).and_then(|v| u32::try_from(v).ok());
                 Some(EngineEvent::VideoSize(self.combined_video_size()))
             }
             PROP_VIDEO_HEIGHT => {
+                if !file_ready {
+                    return None;
+                }
                 self.video_h = read_prop_i64(prop).and_then(|v| u32::try_from(v).ok());
                 Some(EngineEvent::VideoSize(self.combined_video_size()))
             }
             PROP_VIDEO_ROTATE => {
+                if !file_ready {
+                    return None;
+                }
                 self.video_rotate = read_prop_i64(prop).unwrap_or(0);
+                let mode = self.fit_mode;
+                let ambient = self.ambient_wanted;
+                self.apply_video_presentation(mode, ambient);
                 Some(EngineEvent::VideoSize(self.combined_video_size()))
             }
             PROP_TRACK_LIST => {
+                if !file_ready {
+                    return None;
+                }
                 if prop.format == MPV_FORMAT_NODE && !prop.data.is_null() {
                     let node = unsafe { &*(prop.data as *const mpv_node) };
                     let (audio, subtitles) =
@@ -1017,6 +1194,24 @@ impl MpvEngine {
         }
     }
 
+    fn get_property_double(&self, name: &str) -> Option<f64> {
+        let c_name = CString::new(name).ok()?;
+        let mut val: f64 = 0.0;
+        let rc = unsafe {
+            (self.api.mpv_get_property)(
+                self.handle,
+                c_name.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                (&mut val as *mut f64).cast(),
+            )
+        };
+        if rc >= 0 && val.is_finite() {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
     /// Language of the subtitle that is on now: `None` = no subtitle, `Some(None)` = it does not say.
     pub fn shown_sub_lang(&self) -> Option<Option<String>> {
         self.get_property_i64("current-tracks/sub/id")?;
@@ -1082,33 +1277,153 @@ impl Drop for MpvEngine {
     }
 }
 
-/// What mpv needs to show the picture in one of the ways of `VIDEO_FITS`, or on the way from one to another.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct VideoFit {
-    pub keep_shape: bool,
-    pub panscan: f64,
-    pub zoom: f64,
-    pub scale_x: f64,
-    pub scale_y: f64,
+/// Native mpv picture-fit modes matching `VIDEO_FITS` ("fit", "fill", "stretch", "original").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoFitMode {
+    Fit,
+    Fill,
+    Stretch,
+    Original,
 }
 
-impl VideoFit {
-    /// `weights`: fill, stretch, original (0..1). Sizes in real pixels.
-    pub fn new(weights: [f32; 3], window: (u32, u32), video: (u32, u32)) -> Self {
-        let [fill, stretch, original] = weights.map(f64::from);
-        let (w, h, vw, vh) = (window.0.max(1) as f64, window.1.max(1) as f64, video.0.max(1) as f64, video.1.max(1) as f64);
-        // Over 1: bars at the sides; under 1: above and below.
-        let bars = (w / h) / (vw / vh);
-        let fit = (w / vw).min(h / vh);
-        Self {
-            keep_shape: stretch < 0.999,
-            panscan: fill,
-            // A film larger than the window stays whole.
-            zoom: (1.0 / fit).log2().min(0.0) * original,
-            scale_x: bars.max(1.0).powf(stretch),
-            scale_y: bars.recip().max(1.0).powf(stretch),
+impl VideoFitMode {
+    pub fn from_setting(s: &str) -> Self {
+        match s {
+            "fill" => Self::Fill,
+            "stretch" => Self::Stretch,
+            "original" => Self::Original,
+            _ => Self::Fit,
         }
     }
+
+    /// Native `(keepaspect, panscan, video-unscaled)` triple for mpv.
+    /// Uses mpv's built-in modes directly (never `video-aspect-override` or per-frame scale tweens),
+    /// so switches happen in one clean step with zero GPU FBO churn and window resizes stay native.
+    pub fn mpv_props(self) -> (bool, f64, &'static str) {
+        match self {
+            Self::Fit => (true, 0.0, "no"),
+            Self::Fill => (true, 1.0, "no"),
+            Self::Stretch => (false, 0.0, "no"),
+            Self::Original => (true, 0.0, "downscale-big"),
+        }
+    }
+}
+
+/// GPU shader that replaces black letterbox/pillarbox bars in Fit mode with a soft,
+/// edge-stretched blurred glow from the live frame (<0.05 ms on GPU, 0 CPU).
+const AMBIENT_BARS_GLSL: &str = r#"//!HOOK MAIN
+//!BIND HOOKED
+//!SAVE RAWVID
+//!WIDTH HOOKED.w
+//!HEIGHT HOOKED.h
+//!COMPONENTS 4
+
+vec4 hook() {
+    return HOOKED_tex(HOOKED_pos);
+}
+
+//!HOOK MAIN
+//!BIND HOOKED
+//!SAVE AMB1
+//!WIDTH 48
+//!HEIGHT 27
+//!COMPONENTS 4
+
+vec4 hook() {
+    vec2 p = HOOKED_pos;
+    vec2 dx = vec2(1.0 / 48.0, 0.0);
+    vec4 c = vec4(0.0);
+    c += HOOKED_tex(clamp(p - dx * 3.0, 0.001, 0.999)) * 0.06;
+    c += HOOKED_tex(clamp(p - dx * 2.0, 0.001, 0.999)) * 0.12;
+    c += HOOKED_tex(clamp(p - dx * 1.0, 0.001, 0.999)) * 0.19;
+    c += HOOKED_tex(clamp(p,            0.001, 0.999)) * 0.26;
+    c += HOOKED_tex(clamp(p + dx * 1.0, 0.001, 0.999)) * 0.19;
+    c += HOOKED_tex(clamp(p + dx * 2.0, 0.001, 0.999)) * 0.12;
+    c += HOOKED_tex(clamp(p + dx * 3.0, 0.001, 0.999)) * 0.06;
+    return c;
+}
+
+//!HOOK MAIN
+//!BIND AMB1
+//!SAVE AMB2
+//!WIDTH 48
+//!HEIGHT 27
+//!COMPONENTS 4
+
+vec4 hook() {
+    vec2 p = AMB1_pos;
+    vec2 dy = vec2(0.0, 1.0 / 27.0);
+    vec4 c = vec4(0.0);
+    c += AMB1_tex(clamp(p - dy * 3.0, 0.001, 0.999)) * 0.06;
+    c += AMB1_tex(clamp(p - dy * 2.0, 0.001, 0.999)) * 0.12;
+    c += AMB1_tex(clamp(p - dy * 1.0, 0.001, 0.999)) * 0.19;
+    c += AMB1_tex(clamp(p,            0.001, 0.999)) * 0.26;
+    c += AMB1_tex(clamp(p + dy * 1.0, 0.001, 0.999)) * 0.19;
+    c += AMB1_tex(clamp(p + dy * 2.0, 0.001, 0.999)) * 0.12;
+    c += AMB1_tex(clamp(p + dy * 3.0, 0.001, 0.999)) * 0.06;
+    return c;
+}
+
+//!HOOK OUTPUT
+//!BIND HOOKED
+//!BIND RAWVID
+//!BIND AMB2
+
+vec4 hook() {
+    vec2 p = HOOKED_pos;
+    float win_ar = HOOKED_size.x / max(HOOKED_size.y, 1.0);
+    float vid_ar = RAWVID_size.x / max(RAWVID_size.y, 1.0);
+    if (abs(win_ar - vid_ar) < 0.008) {
+        return HOOKED_tex(p);
+    }
+
+    if (vid_ar > win_ar) {
+        float bar = 0.5 * (1.0 - win_ar / vid_ar);
+        if (p.y >= bar && p.y <= 1.0 - bar) {
+            float vy = (p.y - bar) / (1.0 - 2.0 * bar);
+            return RAWVID_tex(vec2(p.x, vy));
+        }
+        float d = (p.y < bar) ? (bar - p.y) / max(bar, 0.001) : (p.y - (1.0 - bar)) / max(bar, 0.001);
+        float sy = (p.y < bar) ? (0.02 + d * 0.22) : (0.98 - d * 0.22);
+        vec3 glow = (AMB2_tex(vec2(clamp(p.x - 0.015, 0.001, 0.999), sy)).rgb
+                   + AMB2_tex(vec2(p.x, sy)).rgb * 2.0
+                   + AMB2_tex(vec2(clamp(p.x + 0.015, 0.001, 0.999), sy)).rgb) * 0.25;
+        float atten = mix(0.84, 0.26, pow(clamp(d, 0.0, 1.0), 0.85));
+        float seam = smoothstep(0.0, 0.05, d);
+        vec3 edge_vid = RAWVID_tex(vec2(p.x, p.y < bar ? 0.002 : 0.998)).rgb;
+        vec3 col = mix(mix(edge_vid, glow, 0.72) * 0.88, glow * atten, seam);
+        return vec4(col, 1.0);
+    } else {
+        float bar = 0.5 * (1.0 - vid_ar / win_ar);
+        if (p.x >= bar && p.x <= 1.0 - bar) {
+            float vx = (p.x - bar) / (1.0 - 2.0 * bar);
+            return RAWVID_tex(vec2(vx, p.y));
+        }
+        float d = (p.x < bar) ? (bar - p.x) / max(bar, 0.001) : (p.x - (1.0 - bar)) / max(bar, 0.001);
+        float sx = (p.x < bar) ? (0.02 + d * 0.22) : (0.98 - d * 0.22);
+        vec3 glow = (AMB2_tex(vec2(sx, clamp(p.y - 0.015, 0.001, 0.999))).rgb
+                   + AMB2_tex(vec2(sx, p.y)).rgb * 2.0
+                   + AMB2_tex(vec2(sx, clamp(p.y + 0.015, 0.001, 0.999))).rgb) * 0.25;
+        float atten = mix(0.84, 0.26, pow(clamp(d, 0.0, 1.0), 0.85));
+        float seam = smoothstep(0.0, 0.05, d);
+        vec3 edge_vid = RAWVID_tex(vec2(p.x < bar ? 0.002 : 0.998, p.y)).rgb;
+        vec3 col = mix(mix(edge_vid, glow, 0.72) * 0.88, glow * atten, seam);
+        return vec4(col, 1.0);
+    }
+}
+"#;
+
+fn write_ambient_shader(shader_cache: Option<&Path>) -> Option<PathBuf> {
+    let dir = shader_cache
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| env::temp_dir().join("rplayer-shaders"));
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("ambient_bars.glsl");
+    let same = std::fs::read_to_string(&path).ok().as_deref() == Some(AMBIENT_BARS_GLSL);
+    if !same {
+        std::fs::write(&path, AMBIENT_BARS_GLSL).ok()?;
+    }
+    Some(path)
 }
 
 pub fn bundled_fonts_dir() -> Option<PathBuf> {
@@ -1453,17 +1768,12 @@ mod tests {
     }
 
     #[test]
-    fn picture_fit_numbers() {
-        let film = (1280, 536);
-        let f = |w: [f32; 3]| VideoFit::new(w, (1920, 1080), film);
-        assert_eq!(f([0.0; 3]), VideoFit { keep_shape: true, panscan: 0.0, zoom: 0.0, scale_x: 1.0, scale_y: 1.0 });
-        assert_eq!(f([1.0, 0.0, 0.0]).panscan, 1.0);
-        let s = f([0.0, 1.0, 0.0]);
-        // The fitted picture is 804 high and has to grow to 1080.
-        assert!(!s.keep_shape && s.scale_x == 1.0 && (s.scale_y - 1080.0 / 804.0).abs() < 1e-9, "{s:?}");
-        let o = f([0.0, 0.0, 1.0]);
-        assert!((o.zoom.exp2() - 1280.0 / 1920.0).abs() < 1e-9);
-        assert_eq!(VideoFit::new([0.0, 0.0, 1.0], (640, 360), film).zoom, 0.0, "never larger than the window");
+    fn video_fit_modes_map_to_native_mpv_properties() {
+        assert_eq!(VideoFitMode::from_setting("fit").mpv_props(), (true, 0.0, "no"));
+        assert_eq!(VideoFitMode::from_setting("fill").mpv_props(), (true, 1.0, "no"));
+        assert_eq!(VideoFitMode::from_setting("stretch").mpv_props(), (false, 0.0, "no"));
+        assert_eq!(VideoFitMode::from_setting("original").mpv_props(), (true, 0.0, "downscale-big"));
+        assert_eq!(VideoFitMode::from_setting("unknown"), VideoFitMode::Fit);
     }
 
     #[test]

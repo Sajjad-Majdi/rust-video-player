@@ -949,13 +949,13 @@ fn installer_file_name(url: &str, is_small: bool) -> String {
 // Windows BCrypt SHA-256
 // ---------------------------------------------------------------------------
 
-struct Sha256Hasher {
+pub(crate) struct Sha256Hasher {
     alg: BCRYPT_ALG_HANDLE,
     hash: BCRYPT_HASH_HANDLE,
 }
 
 impl Sha256Hasher {
-    fn new() -> Result<Self, ()> {
+    pub(crate) fn new() -> Result<Self, ()> {
         let mut alg = BCRYPT_ALG_HANDLE::default();
         let st = unsafe {
             BCryptOpenAlgorithmProvider(
@@ -979,7 +979,7 @@ impl Sha256Hasher {
         Ok(Self { alg, hash })
     }
 
-    fn update(&mut self, data: &[u8]) -> Result<(), ()> {
+    pub(crate) fn update(&mut self, data: &[u8]) -> Result<(), ()> {
         if data.is_empty() {
             return Ok(());
         }
@@ -987,7 +987,7 @@ impl Sha256Hasher {
         if st.is_ok() { Ok(()) } else { Err(()) }
     }
 
-    fn finish_hex(self) -> Result<String, ()> {
+    pub(crate) fn finish_hex(self) -> Result<String, ()> {
         let mut digest = [0u8; 32];
         let st = unsafe { BCryptFinishHash(self.hash, &mut digest, 0) };
         if !st.is_ok() {

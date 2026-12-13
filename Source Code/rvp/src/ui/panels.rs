@@ -849,16 +849,17 @@ impl S {
         // Playback switches.
         self.group_header(p, "Playback", x, y);
         y += 24.0;
-        let switches = [
-            ("Resume where I left off", s.remember_position),
-            ("Play next file automatically", s.auto_next),
-            ("Fit window to video", s.fit_window_to_video),
-            ("Hardware decoding", s.hardware_decode),
+        let switches: [(u8, &str, bool); 5] = [
+            (0, "Resume where I left off", s.remember_position),
+            (1, "Play next file automatically", s.auto_next),
+            (2, "Fit window to video", s.fit_window_to_video),
+            (5, "Ambient bars", s.ambient_bars),
+            (3, "Hardware decoding", s.hardware_decode),
         ];
-        for (i, (label, on)) in switches.iter().enumerate() {
+        for (idx, (sw_id, label, on)) in switches.iter().enumerate() {
             let r = R::new(x - 8.0, y, iw + 16.0, 48.0);
-            let id = Id::Switch(i as u8);
-            self.switch_row(p, c, id, r, label, *on, i > 0);
+            let id = Id::Switch(*sw_id);
+            self.switch_row(p, c, id, r, label, *on, idx > 0);
             if live {
                 self.clip_hit(r, body, id, true);
             }

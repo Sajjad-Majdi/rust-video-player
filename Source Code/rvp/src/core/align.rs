@@ -142,7 +142,12 @@ pub fn align(cues: &[Cue], speech: &[f32], progress: &dyn Fn(f32), cancel: &Atom
     let used = |c: &Cue| all || c.spoken;
     let lines = if all { cues.len() } else { talk };
     let refr = center(speech);
-    let last = cues.iter().fold(0.0f64, |a, c| a.max(c.end));
+    let max_sub_time = (refr.len() as f64 * BIN_S + MAX_SHIFT).max(60.0);
+    // Clamp against corrupt outlier timestamps (e.g. "99:00:00" credit lines) so FFT never blows up RAM/CPU.
+    let last = cues
+        .iter()
+        .filter(|c| c.start.is_finite() && c.end.is_finite() && c.start >= 0.0 && c.start <= max_sub_time)
+        .fold(0.0f64, |a, c| a.max(c.end.min(max_sub_time)));
     let need = refr.len() + (last * 1.05 / BIN_S) as usize + 2;
     let size = need.next_power_of_two();
     let fft = Fft::new(size);
@@ -152,17 +157,19 @@ pub fn align(cues: &[Cue], speech: &[f32], progress: &dyn Fn(f32), cancel: &Atom
 
     // Frame rate and the single best offset.
     let max_bin = (MAX_SHIFT / BIN_S) as i64;
-    let mut best: Option<(f64, f32, f32)> = None; // ratio, peak, z
+    let mut best: Option<(f64, f32, i64)> = None; // ratio, peak, offset_bin
     for (ri, &ratio) in RATIOS.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
         progress(0.05 + 0.65 * ri as f32 / RATIOS.len() as f32);
         let mut s = vec![(0.0f32, 0.0f32); size];
-        for c in cues.iter().filter(|c| used(c)) {
+        for c in cues.iter().filter(|c| used(c) && c.start.is_finite() && c.end.is_finite() && c.start >= 0.0 && c.start <= max_sub_time) {
             let a = (c.start.max(0.0) * ratio / BIN_S) as usize;
             let b = ((c.end.max(0.0) * ratio / BIN_S) as usize).min(a + 500).min(size);
-            s[a.min(b)..b].iter_mut().for_each(|x| x.0 = 1.0);
+            if a < b {
+                s[a..b].iter_mut().for_each(|x| x.0 = 1.0);
+            }
         }
         fft.run(&mut s);
         for (x, r) in s.iter_mut().zip(&spec) {
@@ -173,24 +180,56 @@ pub fn align(cues: &[Cue], speech: &[f32], progress: &dyn Fn(f32), cancel: &Atom
         }
         fft.run(&mut s);
         let at = |o: i64| s[o.rem_euclid(size as i64) as usize].0 / size as f32;
-        let (mut top, mut sq, mut n) = (f32::MIN, 0.0f64, 0u32);
+        let (mut top, mut top_o) = (f32::MIN, 0i64);
         for o in -max_bin..=max_bin {
             if o.unsigned_abs() as usize >= size / 2 {
                 continue;
             }
             let v = at(o);
-            sq += (v as f64).powi(2);
-            n += 1;
-            top = top.max(v);
+            if v > top {
+                top = v;
+                top_o = o;
+            }
         }
-        let z = top / ((sq / n.max(1) as f64).sqrt() as f32).max(1e-6);
-        // The film's own speed wins unless another one is clearly better.
-        let better = best.map(|b| top > b.1 * if b.0 == 1.0 { 1.12 } else { 1.0 }).unwrap_or(true);
+        // The film's own speed wins unless another ratio is clearly better (extra guard on the tiny 24/23.976
+        // ratios so a single mid-film cut never mimics a 0.1% frame-rate drift).
+        let margin = if best.is_some_and(|b| b.0 == 1.0) {
+            if (ratio - 1.0).abs() < 0.005 { 1.28 } else { 1.18 }
+        } else {
+            1.0
+        };
+        let better = best.map(|b| top > b.1 * margin).unwrap_or(true);
         if better {
-            best = Some((ratio, top, z));
+            best = Some((ratio, top, top_o));
         }
     }
-    let (ratio, _, _) = best?;
+    let (mut ratio, _, best_bin) = best?;
+    // For tiny 0.1% ratios (24/23.976), verify the first and last thirds of spoken cues BOTH fit better
+    // under `ratio` than `1.0` at their own best local shifts; a cut fails this check.
+    if ratio != 1.0 && (ratio - 1.0).abs() < 0.005 {
+        let spoken: Vec<usize> = (0..cues.len()).filter(|&i| used(&cues[i]) && cues[i].start <= max_sub_time).collect();
+        if spoken.len() >= 30 {
+            let third = spoken.len() / 3;
+            let off_s = best_bin as f64 * BIN_S;
+            let part_score = |slice: &[usize], r: f64, off: f64| -> f32 {
+                slice
+                    .iter()
+                    .map(|&i| {
+                        let a = ((cues[i].start * r + off) / BIN_S).round().clamp(0.0, refr.len() as f64) as usize;
+                        let b = ((cues[i].end.min(cues[i].start + 8.0) * r + off) / BIN_S)
+                            .round()
+                            .clamp(a as f64, refr.len() as f64) as usize;
+                        refr[a..b].iter().copied().sum::<f32>()
+                    })
+                    .sum()
+            };
+            let s_first = part_score(&spoken[..third], ratio, off_s);
+            let s_last = part_score(&spoken[spoken.len() - third..], ratio, off_s);
+            if s_first <= 0.0 || s_last <= 0.0 {
+                ratio = 1.0;
+            }
+        }
+    }
     progress(0.72);
 
     let sub: Vec<(f64, f64)> = cues.iter().map(|c| (c.start * ratio, c.end.max(c.start) * ratio)).collect();
@@ -281,13 +320,32 @@ pub fn align(cues: &[Cue], speech: &[f32], progress: &dyn Fn(f32), cancel: &Atom
     penalty = real;
     }
 
-    // Segments with one offset each; fine tune every one to 20 ms.
+    // Segments with one offset each; drop tiny micro-segments (< 6 spoken cues) into their better neighbour,
+    // then fine tune every kept segment to 20 ms.
     let mut segs: Vec<(usize, usize, f64)> = Vec::new();
     for (n, o) in offs.iter().enumerate() {
         match segs.last_mut() {
             Some(s) if (s.2 - o).abs() < 0.4 => s.1 = n + 1,
             _ => segs.push((n, n + 1, *o)),
         }
+    }
+    let seg_spoken = |s: &(usize, usize, f64)| order[s.0..s.1].iter().filter(|&&i| used(&cues[i])).count();
+    while segs.len() > 1 {
+        let Some(tiny) = segs.iter().position(|s| seg_spoken(s) < 6) else {
+            break;
+        };
+        let s = segs.remove(tiny);
+        let into = if tiny == 0 {
+            0
+        } else if tiny >= segs.len() {
+            segs.len() - 1
+        } else {
+            let left_sc: f32 = order[s.0..s.1].iter().map(|&i| gain(i, segs[tiny - 1].2)).sum();
+            let right_sc: f32 = order[s.0..s.1].iter().map(|&i| gain(i, segs[tiny].2)).sum();
+            if left_sc >= right_sc { tiny - 1 } else { tiny }
+        };
+        segs[into].0 = segs[into].0.min(s.0);
+        segs[into].1 = segs[into].1.max(s.1);
     }
     for s in segs.iter_mut() {
         let fit = |o: f64| order[s.0..s.1].iter().map(|i| gain(*i, o)).sum::<f32>();
@@ -348,7 +406,11 @@ pub fn align(cues: &[Cue], speech: &[f32], progress: &dyn Fn(f32), cancel: &Atom
     }
     let len = refr.len() as f64 * BIN_S;
     for t in times.iter_mut() {
-        if t.1 <= 0.0 || t.0 >= len + 5.0 {
+        if !t.0.is_finite() || !t.1.is_finite() {
+            *t = (0.0, 0.0);
+            continue;
+        }
+        if t.1 <= 0.0 || t.0 >= len + 60.0 {
             t.1 = t.0;
         }
         t.0 = t.0.max(0.0);
@@ -356,10 +418,15 @@ pub fn align(cues: &[Cue], speech: &[f32], progress: &dyn Fn(f32), cancel: &Atom
     }
 
     // How sure: total fit of the path against the spread of wrong offsets. A path of n segments could also be luck,
-    // so the bar rises with the segments.
+    // so the bar rises with the segments, and absurdly fragmented paths are never trusted.
     let total: f32 = segs.iter().map(|s| order[s.0..s.1].iter().map(|i| gain(*i, s.2)).sum::<f32>()).sum();
-    let z = total / noise - 1.5 * (segs.len() as f32 - 1.0);
-    let confidence = ((z - 4.5) / 8.0).clamp(0.0, 1.0);
+    let max_sane_segs = (lines / 25).clamp(2, 12);
+    let confidence = if total <= 0.0 || segs.len() > max_sane_segs {
+        0.0
+    } else {
+        let z = total / noise - 2.2 * (segs.len() as f32 - 1.0);
+        ((z - 4.5) / 8.0).clamp(0.0, 1.0)
+    };
 
     let mut sorted: Vec<f64> = segs.iter().flat_map(|s| std::iter::repeat_n(s.2, s.1 - s.0)).collect();
     sorted.sort_by(f64::total_cmp);
@@ -523,6 +590,18 @@ mod tests {
             let r = run(&film(700, 100 + seed), &speech(&film(700, 500 + seed), seed));
             assert!(r.confidence < 0.35, "{} splits {}", r.confidence, r.splits);
         }
+    }
+
+    #[test]
+    fn outlier_credit_timestamp_does_not_blow_up_alignment() {
+        let truth = film(500, 41);
+        let mut sub: Vec<Cue> = truth.iter().map(|c| Cue { start: c.start - 1.8, end: c.end - 1.8, spoken: true }).collect();
+        // Corrupt fan-sub credit line at 99 hours must not cause OOM or bad alignment.
+        sub.push(Cue { start: 99.0 * 3600.0, end: 99.0 * 3600.0 + 4.0, spoken: true });
+        let r = run(&sub, &speech(&truth, 19));
+        assert_eq!((r.splits, r.fps_ratio), (0, 1.0));
+        assert!((r.shift - 1.8).abs() < 0.08, "{}", r.shift);
+        assert!(r.confidence > 0.7, "{}", r.confidence);
     }
 
     #[test]
