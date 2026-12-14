@@ -91,6 +91,15 @@ impl S {
         let media = st.has_media();
         if media {
             self.draw_cover(p, st, c);
+            let env = super::music::Env {
+                shift: self.sheet_shift.get(c) * (SHEET_W + 12.0),
+                bar_m: if st.fullscreen { 16.0 } else { 12.0 },
+                chrome: self.chrome_on,
+                spectrum: data.music.spectrum.as_deref().filter(|_| st.music && data.music.serial == data.open_serial),
+                pos: self.shown_pos(st, c.now),
+                speed: st.speed,
+            };
+            self.mus.draw(p, c, &env);
         }
         let sv = if media { self.start_tw.get(c) } else { 1.0 };
         if !media || sv > 0.01 {
@@ -125,6 +134,7 @@ impl S {
         if self.chrome_on && st.is_playing() {
             c.wake_at(self.last_act + 2.5);
         }
+        self.fit_wake(c);
         if let Some(t) = self.upnext_at {
             c.wake_at(t + 5.0);
         }
@@ -279,14 +289,14 @@ impl S {
         let rise = 8.0 * (1.0 - ease(Ease::Out, (c.since(t0 + 0.08, 0.35) / 0.35).clamp(0.0, 1.0)));
         let label = if dg > 0.5 {
             if bad {
-                "Not a video"
+                CANT_PLAY
             } else {
                 "Drop to play"
             }
         } else if bad_flash > 0.01 {
-            "Not a video"
+            CANT_PLAY
         } else {
-            "Open video"
+            "Open video or music"
         };
         let ly = cy + r + 26.0 + rise * p.mot + 10.0 * dg;
         p.push_move(shake, 0.0);
@@ -327,7 +337,7 @@ impl S {
         p.push_move(0.0, 10.0 * (1.0 - ca));
         p.glass(x, y, w, card_h, 18.0, 1.0);
         self.hit(R::new(x, y, w, card_h), Id::RecentsCard, false);
-        p.text("Continue watching", x + 18.0, y + 16.0, 12.0, W_SEMI, pal.t3, w - 36.0);
+        p.text(if data.recents.iter().any(|r| is_audio_path(&r.path)) { "Continue" } else { "Continue watching" }, x + 18.0, y + 16.0, 12.0, W_SEMI, pal.t3, w - 36.0);
         p.clip(x, y + 40.0, w, card_h - 40.0);
         if let Some((g, gy, gt0)) = self.ghost.clone() {
             let t = ((now - gt0) / 0.22) as f32;
@@ -381,7 +391,7 @@ impl S {
         let tx = rr.x + 10.0;
         let ty = rr.cy() - 18.0;
         p.fill_rr(tx, ty, 36.0, 36.0, 10.0, pal.accent.with_a(0.13));
-        p.icon(ic::FILM, tx + 18.0, ty + 18.0, 17.0, pal.accent);
+        p.icon(if is_audio_path(&r.path) { ic::NOTE } else { ic::FILM }, tx + 18.0, ty + 18.0, 17.0, pal.accent);
         let text_x = tx + 48.0;
         let text_w = rr.r() - text_x - 40.0;
         p.text_v(&r.title, text_x, rr.y + 17.0, 13.5, W_SEMI, pal.t1, text_w);
@@ -427,7 +437,7 @@ impl S {
         let cw = (w - 32.0).min(400.0);
         let (title, line, file) = if engine {
             (
-                "Video engine missing",
+                "Player engine missing",
                 "libmpv-2.dll was not found next to the app.".to_string(),
                 String::new(),
             )
@@ -556,9 +566,10 @@ impl S {
         let now = c.now;
         let ch = self.chrome_tw.get(c);
 
-        // Shades behind the glass (fade with the bar).
-        if ch > 0.002 {
-            p.push_alpha(ch);
+        // Shades behind the glass (fade with the bar). The music stage is calm enough without them.
+        let film = 1.0 - self.mus.on.get(c);
+        if ch * film > 0.002 {
+            p.push_alpha(ch * film);
             p.vgrad(0.0, h - 140.0, w, 140.0, pal.shade.with_a(0.0), pal.shade);
             p.vgrad(0.0, 0.0, w, 90.0, pal.shade.a(0.8), pal.shade.with_a(0.0));
             p.pop_alpha();
@@ -577,9 +588,10 @@ impl S {
         if sp > 0.01 {
             c.keep();
             let a0 = ((now % 0.9) / 0.9 * 360.0) as f32;
+            let (cx, cy) = self.middle(st);
             p.push_alpha(sp);
-            p.stroke_circle(w * 0.5, h * 0.5, 20.0, WHITE.with_a(0.16), 3.5);
-            p.arc(w * 0.5, h * 0.5, 20.0, a0, 100.0, pal.accent, 3.5);
+            p.stroke_circle(cx, cy, 20.0, WHITE.with_a(0.16), 3.5);
+            p.arc(cx, cy, 20.0, a0, 100.0, pal.accent, 3.5);
             p.pop_alpha();
         }
 
@@ -635,6 +647,15 @@ impl S {
             self.draw_subs(p, st, data, c);
         }
         self.draw_bar(p, st, data, c, m);
+    }
+
+    /// Middle of the picture, or of the cover.
+    fn middle(&self, st: &PlayerState) -> (f32, f32) {
+        if st.music && self.mus.middle.0 > 0.0 {
+            self.mus.middle
+        } else {
+            (self.w * 0.5, self.h * 0.5)
+        }
     }
 
     fn draw_upnext(&mut self, p: &mut P, st: &PlayerState, data: &UiData, c: &Clock, x: f32, y: f32, a: f32) {
@@ -769,7 +790,10 @@ impl S {
         // Time text.
         let long = st.duration >= 3600.0;
         let pos = self.shown_pos(st, now);
-        let time_s = if eq_w < 520.0 {
+        let music = st.music;
+        // Music has fewer buttons, so it keeps them longer. Where there is no room for both, the time makes way for the
+        // open volume slider.
+        let time_s = if eq_w < if music { 600.0 } else { 520.0 } {
             fmt_time(pos, long)
         } else if self.time_remaining {
             format!("\u{2212}{} / {}", fmt_time(st.duration - pos, long), fmt_time(st.duration, long))
@@ -783,12 +807,14 @@ impl S {
         self.speed_txt.set(&speed_s, now);
         let speed_w = p.measure(&speed_s, 14.0, W_BOLD) + 22.0;
 
+        let room = !music || eq_w >= 520.0 || self.vol_open.target() < 0.5;
         let left_items = [
-            (Id::Prev, 40.0, eq_w >= 520.0),
+            (Id::Prev, 40.0, music || eq_w >= 520.0),
             (Id::Play, 40.0, true),
-            (Id::Next, 40.0, st.has_next && eq_w >= 520.0),
+            (Id::Next, 40.0, st.has_next && (music || eq_w >= 520.0)),
+            (Id::ModeBtn, 40.0, music && eq_w >= 420.0),
             (Id::VolIcon, 40.0 + vs_w, true),
-            (Id::Time, time_w + 16.0, true),
+            (Id::Time, time_w + 16.0, room),
         ];
         let mut x = bx + 8.0;
         let mut placed: Vec<(Id, R, f32)> = Vec::new();
@@ -801,11 +827,11 @@ impl S {
             x += eff + 2.0 * v;
         }
         let right_items = [
-            (Id::ListBtn, 40.0, eq_w >= 560.0),
-            (Id::MoreBtn, 40.0, eq_w < 640.0),
-            (Id::FitBtn, 40.0, eq_w >= 640.0),
-            (Id::SpeedBtn, speed_w, eq_w >= 600.0),
-            (Id::AvBtn, 40.0, true),
+            (Id::ListBtn, 40.0, eq_w >= if music { 420.0 } else { 560.0 }),
+            (Id::MoreBtn, 40.0, eq_w < if music { 470.0 } else { 640.0 }),
+            (Id::FitBtn, 40.0, !music && eq_w >= 640.0),
+            (Id::SpeedBtn, speed_w, eq_w >= if music { 470.0 } else { 600.0 }),
+            (Id::AvBtn, 40.0, !music),
         ];
         let mut rx = bx + bw - 8.0;
         for (id, iw, want) in right_items {
@@ -857,7 +883,7 @@ impl S {
         let cy = r.cy();
         p.push_alpha(v);
         match id {
-            Id::Prev | Id::Next | Id::Play | Id::AvBtn | Id::FitBtn | Id::MoreBtn | Id::FullBtn | Id::ListBtn => {
+            Id::Prev | Id::Next | Id::Play | Id::ModeBtn | Id::AvBtn | Id::FitBtn | Id::MoreBtn | Id::FullBtn | Id::ListBtn => {
                 let open = match id {
                     Id::AvBtn => open_kind == Some(PopKind::Av),
                     Id::FitBtn => open_kind == Some(PopKind::Fit),
@@ -903,6 +929,7 @@ impl S {
                             p.pop_alpha();
                         }
                     }
+                    Id::ModeBtn => self.draw_mode_glyph(p, c, st, cx, cy, Some(r.y + 33.0)),
                     Id::AvBtn => {
                         let on = self.sub_on_tw.get(c);
                         p.glyph_av(cx, cy, ic_c.mix(pal.accent, on));
@@ -1033,6 +1060,36 @@ impl S {
         }
         p.pop_alpha();
         let _ = data;
+    }
+
+    /// Repeat all, repeat one or shuffle. The old glyph turns away, the new one turns in; not the usual order gets the
+    /// same mark as the other buttons that are "on".
+    pub(super) fn draw_mode_glyph(&mut self, p: &mut P, c: &Clock, st: &PlayerState, cx: f32, cy: f32, mark_y: Option<f32>) {
+        let pal = p.pal;
+        let g = super::music::mode_icon(st.play_mode);
+        if g != self.mode_glyph.0 {
+            self.mode_glyph = (g, self.mode_glyph.0, c.now);
+        }
+        self.mode_on.out(if st.play_mode == PlayMode::RepeatAll { 0.0 } else { 1.0 }, c.now, 0.25);
+        let on = self.mode_on.get(c);
+        let col = pal.t1.mix(pal.accent, on);
+        let t = (c.since(self.mode_glyph.2, 0.3) / 0.3).clamp(0.0, 1.0);
+        let (out, e) = (ease(Ease::InOut, t), ease(Ease::Spring, t));
+        for (g, a, s, deg) in [(self.mode_glyph.1, 1.0 - out, 1.0 - 0.5 * out, -60.0 * out), (g, out, 0.5 + 0.5 * e, 60.0 * (1.0 - e))] {
+            if a > 0.002 {
+                p.push_alpha(a);
+                p.push(Xf::rot_at(deg * p.mot, cx, cy));
+                p.push_scale(s, cx, cy);
+                p.icon(g, cx, cy, if mark_y.is_some() { 18.0 } else { 15.0 }, col);
+                p.pop();
+                p.pop();
+                p.pop_alpha();
+            }
+        }
+        if let Some(y) = mark_y.filter(|_| on > 0.01) {
+            let lw = 16.0 * on;
+            p.fill_rr(cx - lw * 0.5, y, lw, 2.5, 1.25, pal.accent);
+        }
     }
 
     /// Text that cross-fades when it changes (centered or left-aligned at x).
@@ -1344,7 +1401,7 @@ impl S {
                 let e = ease(Ease::Out, t);
                 let s = 0.7 + 0.65 * e;
                 let a = 0.95 * (1.0 - e);
-                let (cx, cy) = (w * 0.5, h * 0.5);
+                let (cx, cy) = self.middle(st);
                 p.push_alpha(a);
                 p.push_scale(s, cx, cy);
                 p.fill_circle(cx, cy, 38.0, dark_glass);
@@ -1415,7 +1472,8 @@ impl S {
                 wt_.out(target_w, now, 0.15);
                 let pw = wt_.get(c);
                 let ph = 38.0;
-                let x = w * 0.5 - pw * 0.5;
+                // In the middle of what a side panel leaves free.
+                let x = (w - self.sheet_shift.get(c) * (SHEET_W + 12.0)) * 0.5 - pw * 0.5;
                 let y = 52.0;
                 p.push_alpha(a);
                 p.push_move(0.0, -8.0 * (1.0 - a));
@@ -1466,13 +1524,15 @@ impl S {
             return;
         }
         let sound = matches!(self.drag.as_ref().map(|d| &d.kind), Some(DragKind::Audio(_)));
-        if matches!(self.drag.as_ref().map(|d| &d.kind), Some(DragKind::Sub(_))) {
+        let sub = matches!(self.drag.as_ref().map(|d| &d.kind), Some(DragKind::Sub(_)));
+        if sub && !st.music {
             return self.draw_drop_zones(p, c, a);
         }
         let pal = p.pal;
         let (w, h) = (p.w, p.h);
         let (kind, label) = match self.drag.as_ref().map(|d| &d.kind) {
-            Some(DragKind::Bad) => (1, "Not a video"),
+            Some(DragKind::Bad) => (1, CANT_PLAY),
+            _ if sub => (0, "Drop to show these lyrics"),
             _ if sound => (0, "Drop to play this sound with the film"),
             _ => (0, "Drop to play"),
         };

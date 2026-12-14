@@ -12,9 +12,10 @@ mod ui_api;
 mod ui;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rust_video_player::core::keymap::Modifiers;
-use rust_video_player::{AudioTrack, Command, Keymap, PlayerState, Settings, SubtitleTrack, VideoSize};
+use rust_video_player::{AudioTrack, Command, CoverArt, Keymap, PlayerState, Settings, Spectrum, SubtitleTrack, TrackInfo, VideoSize, BANDS};
 use windows::core::{Interface, HSTRING};
 use windows::Win32::Foundation::{GENERIC_WRITE, HMODULE};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -57,7 +58,8 @@ impl Renderer {
             let mut device: Option<ID3D11Device> = None;
             D3D11CreateDevice(
                 None,
-                D3D_DRIVER_TYPE_WARP,
+                // RVP_GPU=1: the real graphics card, to see what a frame costs.
+                if std::env::var_os("RVP_GPU").is_some() { D3D_DRIVER_TYPE_HARDWARE } else { D3D_DRIVER_TYPE_WARP },
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 Some(&[D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0]),
@@ -218,6 +220,7 @@ struct World {
     online: ui_api::OnlineSubs,
     playlist: Vec<String>,
     sub_text: [String; 2],
+    music: ui_api::MusicView,
     update: ui_api::UpdateView,
 }
 
@@ -240,6 +243,7 @@ impl World {
             playlist: Vec::new(),
             update: Default::default(),
             sub_text: Default::default(),
+            music: Default::default(),
         }
     }
 
@@ -261,6 +265,7 @@ impl World {
             playlist: &self.playlist,
             update: &self.update,
             sub_text: &self.sub_text,
+            music: &self.music,
         }
     }
 
@@ -285,6 +290,7 @@ impl World {
                 Command::AdjustSubDelay { delta } => self.st.sub_delay = ((self.st.sub_delay + delta) * 10.0).round() / 10.0,
                 Command::SeekRel { seconds, .. } => self.st.position = (self.st.position + seconds).clamp(0.0, self.st.duration),
                 Command::SeekAbs { seconds, .. } => self.st.position = seconds,
+                Command::SetPlayMode { mode } => self.st.play_mode = mode,
                 Command::PlaylistMove { from, to } => {
                     let t = self.playlist.remove(from);
                     self.playlist.insert(to, t);
@@ -302,6 +308,42 @@ impl World {
         self.st.playlist_count = self.playlist.len();
         self.st.has_next = true;
         self.st.has_prev = true;
+    }
+
+    /// Song `i` of the fake album; `done` false = only opened, nothing is read yet.
+    fn song(&mut self, i: usize, done: bool) {
+        self.serial += 1;
+        let st = &mut self.st;
+        st.music = true;
+        st.path = Some(format!(r"D:\Music\Night Drive\{}.mp3", SONGS[i].0));
+        st.title = SONGS[i].0.into();
+        (st.duration, st.position) = (SONGS[i].3, 0.0);
+        (st.paused, st.loading, st.volume, st.engine_ready) = (false, false, 80.0, true);
+        (st.has_next, st.has_prev) = (true, true);
+        (st.playlist_index, st.playlist_count) = (Some(i), SONGS.len());
+        st.video_size = None;
+        st.subtitle_tracks.clear();
+        st.audio_tracks.clear();
+        self.playlist = SONGS.iter().map(|s| s.0.to_string()).collect();
+        let n = SONGS.len();
+        self.next = Some(SONGS[(i + 1) % n].0.into());
+        self.prev = Some(SONGS[(i + n - 1) % n].0.into());
+        self.sub_text = Default::default();
+        if done {
+            self.read(i);
+        }
+    }
+
+    /// What the host finds out a moment later.
+    fn read(&mut self, i: usize) {
+        self.music = ui_api::MusicView {
+            serial: self.serial,
+            track: info(i),
+            cover: cover(i).map(Arc::new),
+            cover_done: true,
+            spectrum: Some(Arc::new(beat(i, 40.0))),
+            tracks: (0..SONGS.len()).map(info).collect(),
+        };
     }
 
     fn hits(&mut self) {
@@ -378,6 +420,81 @@ impl World {
     }
 }
 
+// ---------------------------------------------------------------- fake songs
+
+/// File name, artist, album, length. The title is the file name without its number.
+const SONGS: [(&str, &str, &str, f64); 9] = [
+    ("01 - Harbor Lights", "Nova Lane", "Night Drive", 222.0),
+    ("02 - Paper Moons", "Nova Lane", "Night Drive", 197.0),
+    ("03 - باران تویی", "گروه چارتار", "باران تویی", 251.0),
+    ("04 - Slow Water", "", "", 305.0),
+    ("05 - A Very Long Title of a Song That Does Not Want to End, Recorded Live in the Old Town Hall with the Whole Orchestra (Remastered)", "The Society of Remarkably Long Band Names", "Evenings, Volume Two", 611.0),
+    ("06 - شب‌های روشن", "", "", 188.0),
+    ("07 - Grey Morning", "Ida Holm", "Plain", 240.0),
+    ("08 - Podcast 112 - The Deep Sea", "Field Notes", "", 4365.0),
+    ("09 - Video Single", "Ida Holm", "Singles", 201.0),
+];
+
+fn info(i: usize) -> TrackInfo {
+    let s = SONGS[i];
+    TrackInfo { title: s.0[5..].into(), artist: s.1.into(), album: s.2.into(), duration: Some(s.3) }
+}
+
+/// Covers painted here: two in colour, a grey one and a wide one. The others have none.
+fn cover(i: usize) -> Option<CoverArt> {
+    let (w, h, colors) = match i {
+        0 => (600u32, 600u32, [0xE4572E, 0x2E294E, 0xFFC914]),
+        1 => (600, 600, [0x1B998B, 0x0B3954, 0xC8E9A0]),
+        2 => (600, 600, [0x7B2D8B, 0xE0559A, 0x2B1B54]),
+        6 => (600, 600, [0x8A8A8A, 0x3C3C3C, 0xD6D6D6]),
+        8 => (720, 405, [0x2F6690, 0x81C3D7, 0xD9A05B]),
+        _ => return None,
+    };
+    let rgb = |c: u32| [(c & 255) as f32, (c >> 8 & 255) as f32, (c >> 16 & 255) as f32];
+    let [a, b, d] = colors.map(rgb);
+    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+            let mix = |p: [f32; 3], q: [f32; 3], t: f32| [0, 1, 2].map(|k| p[k] + (q[k] - p[k]) * t.clamp(0.0, 1.0));
+            let mut c = mix(b, a, 1.2 - v * 1.3 + 0.12 * (u * 9.0).sin());
+            let r = ((u - 0.62).powi(2) * (w as f32 / h as f32).powi(2) + (v - 0.38).powi(2)).sqrt();
+            c = mix(c, d, ((0.2 - r) * 400.0).clamp(0.0, 1.0));
+            let hill = 0.72 + 0.08 * (u * 7.0 + i as f32).sin();
+            c = mix(c, mix(b, [0.0; 3], 0.35), ((v - hill) * 500.0).clamp(0.0, 1.0));
+            // A little sleeve print.
+            if (0.84..0.87).contains(&v) && (0.08..0.46).contains(&u) || (0.90..0.915).contains(&v) && (0.08..0.30).contains(&u) {
+                c = mix(c, [245.0, 250.0, 255.0], 0.9);
+            }
+            bgra.extend_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8, 255]);
+        }
+    }
+    Some(CoverArt { id: 100 + i as u64, width: w, height: h, bgra, colors })
+}
+
+/// Drums, bass and a tune from a formula, 30 frames a second.
+fn beat(i: usize, secs: f64) -> Spectrum {
+    let sp = Spectrum::default();
+    let mut all = Vec::new();
+    for f in 0..(secs * 30.0) as usize {
+        let t = f as f32 / 30.0;
+        let p = (t * 2.0 + i as f32 * 0.1).fract() * 0.5;
+        let (kick, snare) = ((-p * 9.0).exp(), if (t as i32) % 2 == 0 { 0.0 } else { (-p * 12.0).exp() });
+        let hat = (-((t * 4.0).fract() * 0.25) * 18.0).exp();
+        let tune = 16.0 + 7.0 * (t * 1.7).sin() + 4.0 * (t * 4.1).sin();
+        for b in 0..BANDS {
+            let b = b as f32;
+            let low = (-(b / 5.0).powi(2)).exp() * (0.45 + 0.55 * kick);
+            let mid = (-((b - tune) / 5.0).powi(2)).exp() * 0.62 + (-((b - tune * 1.6) / 4.0).powi(2)).exp() * 0.42;
+            let noise = 0.07 * ((b * 12.9 + f as f32 * 78.2).sin() * 43758.5).fract().abs();
+            let high = (b / 47.0).powi(2) * 0.42 * hat + (-((b - 22.0) / 11.0).powi(2)).exp() * 0.40 * snare;
+            all.push(((low + mid + high + noise + 0.10).min(1.0) * 255.0) as u8);
+        }
+    }
+    sp.push(&all);
+    sp
+}
+
 // ---------------------------------------------------------------- simulation
 
 struct Sim<'r> {
@@ -411,19 +528,29 @@ impl<'r> Sim<'r> {
     /// Advance time, delivering Ticks at the wake-up times on the way, and repaint.
     fn run(&mut self, secs: f64) {
         let end = self.now + secs;
-        self.paint();
+        let mut res = self.paint();
         loop {
-            let next = match self.wake {
-                Some(t) if t <= end => t,
-                _ => break,
-            };
-            self.now = next.max(self.now + 0.001);
+            // Like the host: every frame while something moves, else at the time that was asked for.
+            let frame = if res.animating { self.now + 1.0 / 60.0 } else { f64::INFINITY };
+            let next = frame.min(self.wake.unwrap_or(f64::INFINITY));
+            if next > end {
+                break;
+            }
+            self.go(next.max(self.now + 0.001));
             self.ev(UiEvent::Tick);
-            self.paint();
+            res = self.paint();
         }
-        self.now = end;
+        self.go(end);
         self.ev(UiEvent::StateChanged);
         self.paint();
+    }
+
+    /// Time passes, and the song with it.
+    fn go(&mut self, to: f64) {
+        if self.w.st.music && self.w.st.is_playing() {
+            self.w.st.position += (to - self.now) * self.w.st.speed;
+        }
+        self.now = to;
     }
 
     fn shot(&mut self, name: &str) {
@@ -578,8 +705,237 @@ fn scenes() -> Vec<(&'static str, fn(&mut Renderer) -> ())> {
                 s.shot(&format!("47b_look_settings_{}", name));
             }
         }),
+        ("60_music", |r| {
+            for (name, theme, song, w, h) in [
+                ("midnight", "midnight", 0, 1280.0, 720.0),
+                ("frost", "frost", 0, 1280.0, 720.0),
+                ("frost_none", "frost", 3, 1280.0, 720.0),
+                ("ember_none", "ember", 5, 1280.0, 720.0),
+                ("plum_fa", "plum", 2, 960.0, 540.0),
+                ("sage_long", "sage", 4, 960.0, 540.0),
+                ("small", "midnight", 1, 480.0, 270.0),
+                ("small_light", "blush", 4, 480.0, 270.0),
+                ("tall", "midnight", 2, 560.0, 900.0),
+                ("wide", "frost", 1, 1280.0, 360.0),
+                ("grey", "blush", 6, 1280.0, 720.0),
+                ("video", "midnight", 8, 1280.0, 720.0),
+            ] {
+                let mut s = Sim::new(r, w, h);
+                s.theme(theme);
+                s.w.song(song, true);
+                s.run(4.63);
+                s.shot(&format!("60_music_{}", name));
+            }
+        }),
+        // Two changes of the song, frame by frame: next, then back.
+        ("63_change", |r| {
+            let mut s = Sim::new(r, 960.0, 540.0);
+            s.theme("midnight");
+            s.w.song(0, true);
+            s.run(3.0);
+            for (dir, i) in [("next", 1), ("prev", 0)] {
+                s.w.song(i, false);
+                s.ev(UiEvent::StateChanged);
+                for k in 0..9 {
+                    if k == 1 {
+                        s.w.read(i);
+                        s.ev(UiEvent::StateChanged);
+                    }
+                    s.run(0.06);
+                    s.shot(&format!("63_change_{dir}_{k}"));
+                }
+                s.run(2.0);
+            }
+        }),
+        // Start screen to a song, song to a film and back, frame by frame.
+        ("68_enter", |r| {
+            let mut s = Sim::new(r, 960.0, 540.0);
+            s.w.recents();
+            s.w.recents[1].path = PathBuf::from("Podcast 112.mp3");
+            s.run(1.5);
+            s.shot("68_enter_start_0");
+            let strip = |s: &mut Sim, name: &str| {
+                s.ev(UiEvent::StateChanged);
+                for k in 1..9 {
+                    s.run(0.05);
+                    s.shot(&format!("68_enter_{name}_{k}"));
+                }
+                s.run(1.5);
+                s.shot(&format!("68_enter_{name}_9"));
+            };
+            s.w.song(2, true);
+            strip(&mut s, "start");
+            s.w.st.music = false;
+            s.w.movie();
+            s.w.st.paused = false;
+            strip(&mut s, "film");
+            s.w.song(0, true);
+            strip(&mut s, "song");
+        }),
+        ("64_list", |r| {
+            for (theme, w, h, song) in [("frost", 1280.0, 720.0, 2), ("midnight", 960.0, 540.0, 0), ("ember", 720.0, 480.0, 7)] {
+                let mut s = Sim::new(r, w, h);
+                s.theme(theme);
+                s.w.song(song, true);
+                s.run(2.0);
+                s.click(Id::ListBtn);
+                s.run(0.12);
+                s.shot(&format!("64_list_{theme}_opening"));
+                s.run(0.8);
+                s.hover(Id::Row(ui::G_LIST, if song == 7 { 6 } else { 1 }));
+                s.run(0.3);
+                s.shot(&format!("64_list_{theme}"));
+                if w < 800.0 {
+                    s.click(Id::MoreBtn);
+                    s.run(0.5);
+                    s.click(Id::Row(ui::G_MORE, 5));
+                    assert_eq!(s.w.st.play_mode, rust_video_player::PlayMode::RepeatOne);
+                    s.run(0.5);
+                    s.shot(&format!("64_list_{theme}_more"));
+                }
+            }
+        }),
+        ("65_lyrics", |r| {
+            for (theme, w, h, song, line) in [("midnight", 1280.0, 720.0, 0, "And every light along the harbor knows your name"), ("blush", 1280.0, 720.0, 2, "باران تویی، به خاک من بزن"), ("frost", 480.0, 270.0, 1, "And every light along the harbor knows your name"), ("plum", 560.0, 900.0, 2, "باران تویی، به خاک من بزن")] {
+                let mut s = Sim::new(r, w, h);
+                s.theme(theme);
+                s.w.song(song, true);
+                s.w.st.subtitle_tracks = vec![SubtitleTrack { id: 1, title: "".into(), lang: None, external: true, external_path: Some("a.lrc".into()), selected: true, selected_top: false, codec: None }];
+                s.w.sub_text[0] = "The first line of the song".into();
+                s.run(3.0);
+                s.w.sub_text[0] = line.into();
+                s.ev(UiEvent::StateChanged);
+                s.run(0.1);
+                s.shot(&format!("65_lyrics_{theme}_changing"));
+                s.run(0.6);
+                s.shot(&format!("65_lyrics_{theme}"));
+            }
+        }),
+        ("66_full", |r| {
+            let mut s = Sim::new(r, 1920.0, 1080.0);
+            s.theme("midnight");
+            s.w.song(1, true);
+            s.w.st.fullscreen = true;
+            s.run(1.5);
+            s.shot("66_full_bar");
+            s.run(5.1);
+            s.shot("66_full_idle");
+        }),
+        // Late news: first only the file name, then the tags and the cover; then pause and the play modes.
+        ("67_states", |r| {
+            let mut s = Sim::new(r, 1280.0, 720.0);
+            s.theme("frost");
+            s.run(0.5);
+            s.w.song(0, false);
+            s.ev(UiEvent::StateChanged);
+            s.run(0.25);
+            s.shot("67_states_0_opening");
+            s.run(0.75);
+            s.shot("67_states_1_nothing_read");
+            s.w.read(0);
+            s.ev(UiEvent::StateChanged);
+            s.run(0.18);
+            s.shot("67_states_2_arriving");
+            s.run(2.0);
+            s.key(0x00, 0x13, Modifiers::NONE);
+            assert_eq!(s.w.st.play_mode, rust_video_player::PlayMode::RepeatOne);
+            s.run(0.14);
+            s.shot("67_states_3_mode_changing");
+            s.key(0x00, 0x13, Modifiers::NONE);
+            s.run(0.3);
+            s.hover(Id::ModeBtn);
+            s.run(0.8);
+            s.shot("67_states_4_shuffle");
+            s.w.st.paused = true;
+            s.ev(UiEvent::StateChanged);
+            s.run(0.2);
+            s.shot("67_states_5_pausing");
+            s.run(3.0);
+            s.shot("67_states_6_paused");
+            let res = s.paint();
+            assert!(!res.animating && res.wake_at.is_none(), "a paused song costs no frames: {res:?}");
+        }),
+        // Not a picture: milliseconds per frame, with the work of the graphics card.
+        ("90_cost", |r| {
+            for (name, w, h, scale) in [("1080p", 1920.0, 1080.0, 1.0), ("4K", 1920.0, 1080.0, 2.0)] {
+                for music in [false, true] {
+                    let mut s = Sim::new(r, w, h);
+                    s.scale = scale;
+                    s.w.movie();
+                    if music {
+                        s.w.song(0, true);
+                    }
+                    s.w.st.paused = !music;
+                    s.run(2.0);
+                    s.shot("90_cost");
+                    let n = 200;
+                    let t = std::time::Instant::now();
+                    for _ in 0..n {
+                        s.go(s.now + 1.0 / 30.0);
+                        s.paint();
+                    }
+                    let cpu = t.elapsed();
+                    // Reading the picture back waits for the card.
+                    s.shot("90_cost");
+                    println!("{name} {}: {:.2} ms, of it {:.2} ms to record", if music { "music" } else { "bar over a film" }, t.elapsed().as_secs_f64() * 1e3 / n as f64, cpu.as_secs_f64() * 1e3 / n as f64);
+                }
+            }
+        }),
+        // What floats over the stage: volume in the smallest window, the file menu, files that are dragged in.
+        ("69_over", |r| {
+            let mut s = Sim::new(r, 480.0, 270.0);
+            s.theme("midnight");
+            s.w.song(1, true);
+            s.run(2.0);
+            s.hover(Id::VolIcon);
+            s.run(0.6);
+            s.shot("69_over_volume");
+            let mut s = Sim::new(s.r, 960.0, 540.0);
+            s.theme("sage");
+            s.w.song(1, true);
+            s.run(2.0);
+            s.click(Id::TitleTab);
+            s.run(0.5);
+            s.shot("69_over_menu");
+            s.key(0x1B, 0x01, Modifiers::NONE);
+            s.ev(UiEvent::DragEnter { x: 400.0, y: 300.0, paths: vec![PathBuf::from("other.mp3")] });
+            s.run(0.5);
+            s.shot("69_over_drag");
+            s.ev(UiEvent::DragLeave);
+            s.click_at(480.0, 250.0);
+            s.run(0.32);
+            s.shot("69_over_flash");
+            s.key(0x70, 0x3B, Modifiers::NONE);
+            s.run(1.0);
+            s.shot("69_over_shortcuts");
+        }),
+        ("61_made", |r| {
+            // The covers that are made here, side by side: three themes, six names.
+            for theme in ["frost", "ember", "midnight"] {
+                for name in ["a", "b", "c", "d", "g", "k"] {
+                    let mut s = Sim::new(r, 400.0, 560.0);
+                    s.theme(theme);
+                    s.w.song(3, false);
+                    s.w.st.path = Some(format!("{name}.mp3"));
+                    s.w.read(3);
+                    s.run(2.0);
+                    s.shot_crop(&format!("61_made_{theme}_{name}"), Some(R::new(0.0, 36.0, 400.0, 400.0)));
+                }
+            }
+        }),
+        ("62_zoom", |r| {
+            for (theme, song) in [("frost", 0), ("blush", 2), ("midnight", 0)] {
+                let mut s = Sim::new(r, 1280.0, 720.0);
+                s.scale = 2.0;
+                s.theme(theme);
+                s.w.song(song, true);
+                s.run(4.63);
+                s.shot_crop(&format!("62_zoom_{theme}"), Some(R::new(360.0, 240.0, 560.0, 330.0)));
+            }
+        }),
         ("49_fit", |r| {
-            for (theme, w, h) in [("frost", 1280.0, 720.0), ("midnight", 1280.0, 720.0), ("ember", 560.0, 400.0)] {
+            let mid = |r: R| (r.cx(), r.cy());
+            for (theme, w, h) in [("frost", 1280.0, 720.0), ("midnight", 1280.0, 720.0), ("ember", 560.0, 440.0), ("plum", 480.0, 270.0)] {
                 let mut s = Sim::new(r, w, h);
                 s.theme(theme);
                 s.w.movie();
@@ -592,24 +948,47 @@ fn scenes() -> Vec<(&'static str, fn(&mut Renderer) -> ())> {
                     s.click(Id::Row(ui::G_MORE, 4));
                 }
                 s.run(0.5);
-                if theme == "frost" {
-                    // Default untouched state first.
-                    s.shot("49_fit_frost_default");
+                s.shot(&format!("49_fit_{theme}_1_open"));
+                // The right edge: pointed at, then pulled out.
+                let (x, y) = mid(s.rect(Id::FitGrab(1)));
+                s.move_to(x, y);
+                s.run(0.3);
+                s.shot(&format!("49_fit_{theme}_2_edge"));
+                s.ev(UiEvent::MouseDown { x, y, button: MouseButton::Left, mods: Modifiers::NONE });
+                for i in 1..8 {
+                    s.move_to(x + 3.0 * i as f32, y);
+                    s.run(0.03);
                 }
+                s.run(0.3);
+                s.shot(&format!("49_fit_{theme}_3_pull"));
+                s.ev(UiEvent::MouseUp { x: x + 21.0, y, button: MouseButton::Left, mods: Modifiers::NONE });
+                assert!(s.w.st.video_scale_x > 1.1 && s.w.st.video_zoom == 1.0, "only the width");
+                s.move_to(2.0, h * 0.5);
+                s.run(0.5);
+                s.shot(&format!("49_fit_{theme}_4_done"));
+                // Plus for the size, held for half a second.
+                let (x, y) = mid(s.rect(Id::FitStep(0, true)));
+                s.ev(UiEvent::MouseMove { x, y });
+                s.ev(UiEvent::MouseDown { x, y, button: MouseButton::Left, mods: Modifiers::NONE });
+                s.run(0.8);
+                s.ev(UiEvent::MouseUp { x, y, button: MouseButton::Left, mods: Modifiers::NONE });
+                assert!(s.w.st.video_zoom > 1.1, "{}", s.w.st.video_zoom);
                 s.click(Id::Row(ui::G_FIT, 1));
-                s.run(0.4);
+                s.run(0.5);
                 assert_eq!(s.w.settings.video_fit, "fill");
-                // Adjust Zoom to ~130% and Width to ~85% so we inspect bipolar fills + Reset pill.
-                s.w.st.video_zoom = 1.30;
-                s.w.st.video_scale_x = 0.85;
-                s.ev(UiEvent::StateChanged);
+                s.shot(&format!("49_fit_{theme}_5_fill"));
+                // With the keys, from the preset on: down to the width, one step less.
+                let width = s.w.st.video_scale_x;
+                s.move_to(2.0, h * 0.5);
+                for _ in 0..4 {
+                    s.key(0x28, 0xE050, Modifiers::NONE);
+                }
+                s.key(0x25, 0xE04B, Modifiers::NONE);
                 s.run(0.4);
-                s.hover(Id::FitSlider(0));
-                s.run(0.3);
-                s.shot(&format!("49_fit_{}", theme));
-                // Verify one-click Reset restores everything cleanly.
+                assert!(s.w.st.video_scale_x < width, "the arrow keys reach the width");
+                s.shot(&format!("49_fit_{theme}_6_keys"));
                 s.click(Id::FitReset);
-                s.run(0.3);
+                s.run(0.4);
                 assert_eq!(s.w.settings.video_fit, "fit");
                 assert_eq!((s.w.st.video_zoom, s.w.st.video_scale_x, s.w.st.video_scale_y), (1.0, 1.0, 1.0));
             }

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::core::command::clamp_volume;
+use crate::core::music::PlayMode;
 use crate::core::paths::{data_dir, write_atomic};
 
 pub const SETTINGS_VERSION: u32 = 2;
@@ -64,6 +65,10 @@ pub struct Settings {
     pub subtitle_distance: f32,
     /// Look for an online subtitle when a video has none in the subtitle languages, and offer it.
     pub suggest_online_subs: bool,
+    /// What plays after a song.
+    pub play_mode: PlayMode,
+    /// One volume for all music (videos keep their own).
+    pub music_volume: f64,
 }
 
 impl Default for Settings {
@@ -92,6 +97,8 @@ impl Default for Settings {
             subtitle_back_opacity: 60,
             subtitle_distance: 4.0,
             suggest_online_subs: true,
+            play_mode: PlayMode::default(),
+            music_volume: 100.0,
         }
     }
 }
@@ -108,6 +115,7 @@ impl Settings {
             self.theme_id = "frost".to_string();
         }
         self.volume = clamp_volume(self.volume);
+        self.music_volume = clamp_volume(self.music_volume);
         self.subtitle_size = self
             .subtitle_size
             .clamp(MIN_SUBTITLE_SIZE, MAX_SUBTITLE_SIZE);

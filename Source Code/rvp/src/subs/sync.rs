@@ -21,6 +21,9 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_WAIT,
 };
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 
 use crate::core::align::{align, AlignResult, Vad};
 use crate::core::paths::{normalize_path_key, write_atomic};
@@ -357,10 +360,12 @@ fn extract_via_named_pipe(
         video_path,
         audio_track_id,
         &pipe_name,
+        PCM_RATE,
+        None,
         known_duration,
         &samples_read,
         cancel,
-        on_progress,
+        Some(on_progress),
     );
 
     // Snapshot whether mpv actually connected BEFORE our dummy unblock flips `connected` to true.
@@ -476,10 +481,12 @@ fn extract_via_temp_file(
         video_path,
         audio_track_id,
         &tmp_str,
+        PCM_RATE,
+        None,
         known_duration,
         &samples_read,
         cancel,
-        on_progress,
+        Some(on_progress),
     );
     mpv_done.store(true, Ordering::Release);
 
@@ -526,15 +533,187 @@ impl Drop for HeadlessMpv<'_> {
     }
 }
 
+/// Stream mono s16le PCM from `media_path` via a headless libmpv (`ao=pcm`) over a named pipe.
+/// Used by the music spectrum worker so audio decoding shares the exact pipe machinery as subtitle sync.
+pub fn stream_pcm_over_pipe<F>(
+    api: &MpvApi,
+    media_path: &Path,
+    sample_rate: u32,
+    start_secs: Option<f64>,
+    low_priority: bool,
+    cancel: &AtomicBool,
+    mut on_samples: F,
+) -> Result<(), ()>
+where
+    F: FnMut(&[i16]) -> bool + Send + 'static,
+{
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
+    let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pipe_name = format!(r"\\.\pipe\rvp-pcm-{}-{}", std::process::id(), seq);
+    let wide = to_wide_null(&pipe_name);
+
+    let handle = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(wide.as_ptr()),
+            PIPE_ACCESS_INBOUND,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            1,
+            0,
+            131_072,
+            0,
+            None,
+        )
+    };
+    if handle.is_invalid() {
+        return Err(());
+    }
+
+    let connected = Arc::new(AtomicBool::new(false));
+    let reader_stop = Arc::new(AtomicBool::new(false));
+    let samples_read = Arc::new(AtomicU64::new(0));
+    let conn_bg = Arc::clone(&connected);
+    let stop_bg = Arc::clone(&reader_stop);
+    let handle_raw = handle.0 as isize;
+
+    let reader = thread::Builder::new()
+        .name("rvp-spec-pipe".into())
+        .spawn(move || {
+            if low_priority {
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+            }
+            let h = HANDLE(handle_raw as *mut c_void);
+            let ok = match unsafe { ConnectNamedPipe(h, None) } {
+                Ok(()) => true,
+                Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult(),
+            };
+            conn_bg.store(true, Ordering::Release);
+
+            if ok {
+                let mut raw_buf = [0u8; 32 * 1024];
+                let mut pcm_buf = Vec::with_capacity(16 * 1024 + 1);
+                let mut carry: Option<u8> = None;
+                loop {
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut n: u32 = 0;
+                    let res = unsafe { ReadFile(h, Some(&mut raw_buf), Some(&mut n), None) };
+                    if res.is_err() || n == 0 {
+                        break;
+                    }
+                    decode_s16le_into(&raw_buf[..n as usize], &mut carry, &mut pcm_buf);
+                    if !pcm_buf.is_empty() {
+                        let keep_going = on_samples(&pcm_buf);
+                        pcm_buf.clear();
+                        if !keep_going {
+                            stop_bg.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+            }
+            unsafe {
+                let _ = DisconnectNamedPipe(h);
+                let _ = CloseHandle(h);
+            }
+        })
+        .map_err(|_| {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        })?;
+
+    // Combine external cancellation and reader early-stop (e.g. 2h cap) so mpv stops promptly.
+    let combined_cancel = CombinedCancel {
+        outer: cancel,
+        inner: &reader_stop,
+    };
+    let mpv_res = run_headless_mpv_inner(
+        api,
+        media_path,
+        None,
+        &pipe_name,
+        sample_rate,
+        start_secs,
+        0.0,
+        &samples_read,
+        &combined_cancel,
+        None,
+    );
+
+    // After a normal end the last seconds still wait in the pipe: the reader goes on until it is empty.
+    if mpv_res.is_err() || !connected.load(Ordering::Acquire) {
+        reader_stop.store(true, Ordering::Release);
+    }
+    if !connected.load(Ordering::Acquire) {
+        unblock_named_pipe(&wide);
+    }
+    let _ = reader.join();
+
+    match mpv_res {
+        Ok(()) | Err(MpvRunErr::Cancelled) => Ok(()),
+        Err(MpvRunErr::AoFailed) | Err(MpvRunErr::Other(_)) => Err(()),
+    }
+}
+
+struct CombinedCancel<'a> {
+    outer: &'a AtomicBool,
+    inner: &'a AtomicBool,
+}
+
+impl CombinedCancel<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.outer.load(Ordering::Acquire) || self.inner.load(Ordering::Acquire)
+    }
+}
+
 fn run_headless_mpv(
     api: &MpvApi,
     video_path: &Path,
     audio_track_id: Option<i64>,
     pcm_target: &str,
+    sample_rate: u32,
+    start_secs: Option<f64>,
     known_duration: f64,
     samples_read: &AtomicU64,
     cancel: &AtomicBool,
-    on_progress: &dyn Fn(f32),
+    on_progress: Option<&dyn Fn(f32)>,
+) -> Result<(), MpvRunErr> {
+    let never = AtomicBool::new(false);
+    let combined = CombinedCancel {
+        outer: cancel,
+        inner: &never,
+    };
+    run_headless_mpv_inner(
+        api,
+        video_path,
+        audio_track_id,
+        pcm_target,
+        sample_rate,
+        start_secs,
+        known_duration,
+        samples_read,
+        &combined,
+        on_progress,
+    )
+}
+
+fn run_headless_mpv_inner(
+    api: &MpvApi,
+    video_path: &Path,
+    audio_track_id: Option<i64>,
+    pcm_target: &str,
+    sample_rate: u32,
+    start_secs: Option<f64>,
+    known_duration: f64,
+    samples_read: &AtomicU64,
+    cancel: &CombinedCancel<'_>,
+    on_progress: Option<&dyn Fn(f32)>,
 ) -> Result<(), MpvRunErr> {
     let handle = unsafe { (api.mpv_create)() };
     if handle.is_null() {
@@ -545,15 +724,18 @@ fn run_headless_mpv(
     let aid_str = audio_track_id
         .map(|id| id.to_string())
         .unwrap_or_else(|| "auto".to_string());
+    let rate_str = sample_rate.to_string();
 
     let options: &[(&str, &str)] = &[
         ("vid", "no"),
         ("sid", "no"),
         ("aid", &aid_str),
+        ("audio-display", "no"),
+        ("cover-art-auto", "no"),
         ("ao", "pcm"),
         ("ao-pcm-waveheader", "no"),
         ("ao-pcm-file", pcm_target),
-        ("audio-samplerate", "8000"),
+        ("audio-samplerate", &rate_str),
         ("audio-channels", "mono"),
         ("audio-format", "s16"),
         ("idle", "yes"),
@@ -570,13 +752,19 @@ fn run_headless_mpv(
     for &(k, v) in options {
         let _ = set_opt(api, mpv.handle, k, v);
     }
+    if let Some(s) = start_secs.filter(|s| s.is_finite() && *s > 0.0) {
+        let _ = set_opt(api, mpv.handle, "hr-seek", "yes");
+        let _ = set_opt(api, mpv.handle, "start", &format!("{s:.3}"));
+    }
 
     if unsafe { (api.mpv_initialize)(mpv.handle) } < 0 {
         return Err(MpvRunErr::AoFailed);
     }
 
-    observe_prop(api, mpv.handle, PROP_SYNC_TIME_POS, "time-pos", MPV_FORMAT_DOUBLE);
-    observe_prop(api, mpv.handle, PROP_SYNC_DURATION, "duration", MPV_FORMAT_DOUBLE);
+    if on_progress.is_some() {
+        observe_prop(api, mpv.handle, PROP_SYNC_TIME_POS, "time-pos", MPV_FORMAT_DOUBLE);
+        observe_prop(api, mpv.handle, PROP_SYNC_DURATION, "duration", MPV_FORMAT_DOUBLE);
+    }
 
     let video_str = video_path.to_string_lossy();
     if mpv_cmd(api, mpv.handle, &["loadfile", &video_str, "replace"]) < 0 {
@@ -593,12 +781,12 @@ fn run_headless_mpv(
     let mut last_reported_at = Instant::now() - Duration::from_secs(1);
 
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             let _ = mpv_cmd(api, mpv.handle, &["stop"]);
             return Err(MpvRunErr::Cancelled);
         }
 
-        let ev_ptr = unsafe { (api.mpv_wait_event)(mpv.handle, 0.05) };
+        let ev_ptr = unsafe { (api.mpv_wait_event)(mpv.handle, 0.02) };
         if ev_ptr.is_null() {
             continue;
         }
@@ -633,21 +821,25 @@ fn run_headless_mpv(
             _ => {}
         }
 
-        if duration > 0.0 {
-            let pcm_secs = samples_read.load(Ordering::Relaxed) as f64 / PCM_RATE as f64;
-            let pos = last_pos.max(pcm_secs);
-            let frac = (pos / duration).clamp(0.0, 1.0) as f32;
-            if (frac - last_reported_frac).abs() >= 0.02
-                || last_reported_at.elapsed() >= Duration::from_millis(80)
-            {
-                on_progress(frac);
-                last_reported_frac = frac;
-                last_reported_at = Instant::now();
+        if let Some(report) = on_progress {
+            if duration > 0.0 {
+                let pcm_secs = samples_read.load(Ordering::Relaxed) as f64 / sample_rate as f64;
+                let pos = last_pos.max(pcm_secs);
+                let frac = (pos / duration).clamp(0.0, 1.0) as f32;
+                if (frac - last_reported_frac).abs() >= 0.02
+                    || last_reported_at.elapsed() >= Duration::from_millis(80)
+                {
+                    report(frac);
+                    last_reported_frac = frac;
+                    last_reported_at = Instant::now();
+                }
             }
         }
     }
 
-    on_progress(1.0);
+    if let Some(report) = on_progress {
+        report(1.0);
+    }
     Ok(())
 }
 

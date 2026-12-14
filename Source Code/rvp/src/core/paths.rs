@@ -26,7 +26,15 @@ pub const REGISTERED_VIDEO_EXTENSIONS: &[&str] = &[
 pub const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "vtt"];
 /// Subtitle extensions registered with Windows "Open with" and Default Apps (`--register`).
 pub const REGISTERED_SUBTITLE_EXTENSIONS: &[&str] = &[".srt", ".ass", ".ssa", ".vtt"];
-pub const AUDIO_EXTENSIONS: &[&str] = &["mka", "m4a", "mp3", "aac", "ac3", "eac3", "dts", "flac", "ogg", "opus", "wav", "wma"];
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "mka", "m4a", "m4b", "mp3", "mp2", "aac", "ac3", "eac3", "dts", "flac", "ogg", "oga", "opus",
+    "wav", "wma", "aiff", "aif", "ape", "wv", "amr", "mpc", "tta",
+];
+/// Music extensions registered with Windows "Open with" and Default Apps (`--register`).
+pub const REGISTERED_AUDIO_EXTENSIONS: &[&str] = &[
+    ".mp3", ".m4a", ".m4b", ".flac", ".ogg", ".oga", ".opus", ".wav", ".wma", ".aac", ".mka",
+    ".aiff", ".aif", ".ape", ".wv", ".mp2", ".amr", ".mpc", ".tta", ".ac3", ".eac3", ".dts",
+];
 
 /// Resolve the application data directory.
 /// Priority:

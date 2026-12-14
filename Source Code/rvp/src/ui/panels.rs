@@ -9,7 +9,6 @@ use rust_video_player::core::keymap::SHORTCUT_GROUPS;
 use rust_video_player::core::settings::VIDEO_FITS;
 
 const ROW_H: f32 = 36.0;
-pub(super) const FIT_NAMES: [&str; 4] = ["Fit", "Fill", "Stretch", "Original"];
 const HEAD_H: f32 = 30.0;
 const SEP_H: f32 = 9.0;
 const DELAY_H: f32 = 40.0;
@@ -21,6 +20,8 @@ pub(super) enum RowKind {
     Pick,
     /// Action row with a leading icon.
     Action(char),
+    /// Play mode; a click goes to the next one and the popup stays.
+    Mode,
     /// Opens a More sub-page.
     Nav,
     Back,
@@ -44,12 +45,11 @@ pub(super) enum RowKind {
     Get,
     /// "Audio" with the button for a sound file.
     AudioHead,
-    /// Four compact visual picture-fit presets in one row; holds active index `0..=3`.
-    Fits(u8),
-    /// "Adjust" header with a spring-animated Reset pill when any picture option is modified.
-    FitAdjustHead(bool),
-    /// Center-anchored bipolar zoom/width/height slider: `(axis 0..=2, current scale 0.5..=2.0)`.
-    FitSlider(u8, f64),
+    /// Picture size: the presets, the film to pull, the steps; or all of it side by side (true = with a way back).
+    Fits(super::fit::Spec),
+    FitPad(super::fit::Spec),
+    FitSteps(super::fit::Spec),
+    FitFlat(super::fit::Spec, bool),
 }
 
 #[derive(Clone)]
@@ -69,9 +69,10 @@ impl RowSpec {
             RowKind::Hits(_, v) => super::lists::hits_height(v.len()),
             RowKind::LangHead(..) => 34.0,
             RowKind::Get => 50.0,
-            RowKind::Fits(..) => super::lists::FIT_H,
-            RowKind::FitAdjustHead(..) => super::lists::FIT_HEAD_H,
-            RowKind::FitSlider(..) => super::lists::FIT_SLIDER_H,
+            RowKind::Fits(..) => super::fit::TILES_H,
+            RowKind::FitPad(..) => super::fit::PAD_H,
+            RowKind::FitSteps(..) => super::fit::STEPS_H,
+            RowKind::FitFlat(..) => super::fit::FLAT_H,
             RowKind::Delay | RowKind::Slot | RowKind::AudioHead | RowKind::Progress(_) => DELAY_H,
             RowKind::Note(..) | RowKind::Hit { .. } => super::lists::HIT_H,
             _ => ROW_H,
@@ -95,19 +96,6 @@ pub(super) fn row(id: Id, label: impl Into<String>, detail: impl Into<String>, s
 /// Place of the chosen way in `VIDEO_FITS`.
 pub(super) fn fit_index(s: &Settings) -> usize {
     VIDEO_FITS.iter().position(|f| *f == s.video_fit).unwrap_or(0)
-}
-
-fn fit_rows(st: &PlayerState, data: &UiData) -> Vec<RowSpec> {
-    let cur = fit_index(data.settings) as u8;
-    let modified = cur != 0 || st.has_custom_video_scale();
-    vec![
-        row(Id::None, "", "", false, RowKind::Fits(cur)),
-        row(Id::None, "", "", false, RowKind::Sep),
-        row(Id::None, "Adjust", "", false, RowKind::FitAdjustHead(modified)),
-        row(Id::FitSlider(0), "Zoom", "", false, RowKind::FitSlider(0, st.video_zoom)),
-        row(Id::FitSlider(1), "Width", "", false, RowKind::FitSlider(1, st.video_scale_x)),
-        row(Id::FitSlider(2), "Height", "", false, RowKind::FitSlider(2, st.video_scale_y)),
-    ]
 }
 
 fn audio_detail(codec: Option<&str>, ch: Option<u32>, title: &str, label: &str) -> String {
@@ -193,11 +181,11 @@ impl S {
         v
     }
 
-    fn file_rows(&self) -> Vec<RowSpec> {
+    fn file_rows(&self, st: &PlayerState) -> Vec<RowSpec> {
         vec![
             row(Id::Row(G_FILE, 0), "Open file\u{2026}", "Ctrl+O", false, RowKind::Action(ic::OPEN_FILE)),
             row(Id::Row(G_FILE, 1), "Show in folder", "", false, RowKind::Action(ic::FOLDER)),
-            row(Id::Row(G_FILE, 2), "Close video", "Ctrl+W", false, RowKind::Action(ic::CANCEL)),
+            row(Id::Row(G_FILE, 2), if st.music { "Close song" } else { "Close video" }, "Ctrl+W", false, RowKind::Action(ic::CANCEL)),
         ]
     }
 
@@ -208,14 +196,18 @@ impl S {
                 v.extend(self.speed_rows(st));
                 v
             }
-            2 => {
-                let mut v = vec![row(Id::MoreBack, "Picture size", "", false, RowKind::Back)];
-                v.extend(fit_rows(st, data));
-                v
-            }
+            2 => self.fit_rows(st, data, true),
             _ => {
                 let eq_w = self.bar_r.w + 24.0;
                 let mut v = Vec::new();
+                if st.music {
+                    if eq_w < 420.0 {
+                        v.push(row(Id::Row(G_MORE, 3), "Playlist", format!("{}", st.playlist_count), false, RowKind::Nav));
+                        v.push(row(Id::Row(G_MORE, 5), st.play_mode.label(), "R", false, RowKind::Mode));
+                    }
+                    v.push(row(Id::Row(G_MORE, 2), "Speed", fmt_speed(st.speed), false, RowKind::Nav));
+                    return v;
+                }
                 if eq_w < 560.0 {
                     v.push(row(Id::Row(G_MORE, 3), "Playlist", format!("{}", st.playlist_count), false, RowKind::Nav));
                 }
@@ -225,7 +217,7 @@ impl S {
                         v.push(row(Id::Row(G_MORE, 1), "Next file", "N", false, RowKind::Action(ic::NEXT)));
                     }
                 }
-                v.push(row(Id::Row(G_MORE, 4), "Picture size", FIT_NAMES[fit_index(data.settings)], false, RowKind::Nav));
+                v.push(row(Id::Row(G_MORE, 4), "Picture size", super::fit::NAMES[fit_index(data.settings)], false, RowKind::Nav));
                 if eq_w < 600.0 {
                     v.push(row(Id::Row(G_MORE, 2), "Speed", fmt_speed(st.speed), false, RowKind::Nav));
                 }
@@ -269,8 +261,8 @@ impl S {
         // Columns of rows.
         let cols: Vec<Vec<RowSpec>> = match pop.kind {
             PopKind::Speed => vec![self.speed_rows(st)],
-            PopKind::Fit => vec![fit_rows(st, data)],
-            PopKind::File => vec![self.file_rows()],
+            PopKind::Fit => vec![self.fit_rows(st, data, false)],
+            PopKind::File => vec![self.file_rows(st)],
             PopKind::More => vec![self.more_rows(st, data, pop.page)],
             PopKind::List => Vec::new(),
             PopKind::Av if pop.page == 1 => vec![self.online_rows(data)],
@@ -282,8 +274,10 @@ impl S {
         let col_w: f32 = match pop.kind {
             PopKind::Speed => 160.0,
             PopKind::File => 250.0,
-            PopKind::Fit => 320.0,
-            PopKind::More => [236.0, 236.0, 320.0][pop.page.min(2) as usize],
+            PopKind::Fit if self.fit_flat(false) => super::fit::FLAT_W,
+            PopKind::Fit => super::fit::WIDTH,
+            PopKind::More if pop.page == 2 && self.fit_flat(true) => super::fit::FLAT_W + 30.0,
+            PopKind::More => [236.0, 236.0, super::fit::WIDTH][pop.page.min(2) as usize],
             PopKind::Av => [280.0, 430.0, 240.0][pop.page.min(2) as usize],
             PopKind::List => 0.0,
         };
@@ -350,7 +344,11 @@ impl S {
         p.push_alpha(o);
         p.push_move(0.0, if down { -10.0 } else { 10.0 } * (1.0 - o));
         p.push_scale(0.96 + 0.04 * o, ox, oy);
+        // While the film is pulled the panel lets the real one behind it through.
+        let solid = if pop.kind == PopKind::Fit || (pop.kind == PopKind::More && pop.page == 2) { 1.0 - 0.9 * self.fit_ghost.get(c) } else { 1.0 };
+        p.push_alpha(solid);
         p.glass_panel(px, py, pw, ph, 16.0, 1.3);
+        p.pop_alpha();
         if live && !pop.closing {
             self.hit(pop.rect, Id::PopupBg, false);
         }
@@ -475,6 +473,10 @@ impl S {
             }
             RowKind::Action(g) => {
                 p.icon(*g, tx + 8.0, cy, 15.0, pal.t2);
+                tx += 28.0;
+            }
+            RowKind::Mode => {
+                self.draw_mode_glyph(p, c, st, tx + 8.0, cy, None);
                 tx += 28.0;
             }
             RowKind::Back => {
@@ -613,6 +615,7 @@ impl S {
                     self.toggle_drawer(now);
                 }
                 4 => self.popup_page(2, 1.0, now),
+                5 => self.next_mode(st, now, out),
                 _ => {
                     if let Some(pop) = &mut self.pop {
                         pop.page = 1;

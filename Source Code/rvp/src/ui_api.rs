@@ -12,9 +12,10 @@
 //!   time (one-shot timer) and repaints. Idle = no timers, no frames.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rust_video_player::core::keymap::Modifiers;
-use rust_video_player::{Keymap, PlayerState, Settings};
+use rust_video_player::{CoverArt, Keymap, PlayerState, Settings, Spectrum, TrackInfo};
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 
@@ -59,6 +60,22 @@ pub struct UiData<'a> {
     pub update: &'a UpdateView,
     /// Subtitle lines the UI draws now: bottom, top ("" = none).
     pub sub_text: &'a [String; 2],
+    /// The song that plays (only when `PlayerState::music`).
+    pub music: &'a MusicView,
+}
+
+/// What the music view shows. Filled in steps after a song opens, each step with a `StateChanged`.
+#[derive(Debug, Clone, Default)]
+pub struct MusicView {
+    /// `open_serial` this belongs to.
+    pub serial: u64,
+    pub track: TrackInfo,
+    /// `None` until it is read, and for a song without one; `cover_done` tells the two apart.
+    pub cover: Option<Arc<CoverArt>>,
+    pub cover_done: bool,
+    pub spectrum: Option<Arc<Spectrum>>,
+    /// Tags of the playlist, same indexes as `UiData::playlist`. Empty or shorter while they are read.
+    pub tracks: Vec<TrackInfo>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

@@ -15,7 +15,9 @@ use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_UNORM};
+
+use rust_video_player::CoverArt;
 
 use super::theme::{Pal, C, WHITE};
 
@@ -68,6 +70,10 @@ pub mod ic {
     pub const SWAP: char = '\u{E8CB}';
     pub const GLOBE: char = '\u{E774}';
     pub const DONE: char = '\u{E930}';
+    pub const REPEAT_ALL: char = '\u{E8EE}';
+    pub const REPEAT_ONE: char = '\u{E8ED}';
+    pub const SHUFFLE: char = '\u{E8B1}';
+    pub const NOTE: char = '\u{EC4F}';
 }
 
 pub const W_REG: u16 = 400;
@@ -174,6 +180,10 @@ pub struct Gfx {
     rad: HashMap<u64, ID2D1RadialGradientBrush>,
     geo: HashMap<(u8, i32, i32, i32), ID2D1PathGeometry>,
     dots: Option<(u64, u32, ID2D1BitmapBrush1)>,
+    /// Cover pictures by `CoverArt::id`, the last used one at the end.
+    covers: Vec<(u64, ID2D1BitmapBrush1)>,
+    /// Small picture of the light on the music stage, drawn stretched.
+    light: Option<ID2D1Bitmap1>,
     /// Keeps the context alive, so a rebuilt one can never get the same address as `key`.
     _keep: ID2D1DeviceContext,
 }
@@ -236,8 +246,21 @@ impl Gfx {
                 rad: HashMap::new(),
                 geo: HashMap::new(),
                 dots: None,
+                covers: Vec::new(),
+                light: None,
             })
         }
+    }
+
+    unsafe fn bitmap(dc: &ID2D1DeviceContext, w: u32, h: u32, format: DXGI_FORMAT, data: *const u8, pitch: u32) -> windows::core::Result<ID2D1Bitmap1> {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(data as *const _), pitch, &props)
     }
 
     /// 64x64 grey noise tile made in code (the acrylic trick), drawn at ~2.5%.
@@ -255,22 +278,7 @@ impl Gfx {
             p[3] = 255;
         }
         unsafe {
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                colorContext: std::mem::ManuallyDrop::new(None),
-            };
-            let bmp = dc.CreateBitmap(
-                D2D_SIZE_U { width: 64, height: 64 },
-                Some(px.as_ptr() as *const _),
-                64 * 4,
-                &props,
-            )?;
+            let bmp = Self::bitmap(dc, 64, 64, DXGI_FORMAT_B8G8R8A8_UNORM, px.as_ptr(), 64 * 4)?;
             dc.CreateBitmapBrush(
                 &bmp,
                 Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
@@ -315,10 +323,16 @@ struct LKey {
 const F_ICON: u8 = 1;
 const F_WRAP: u8 = 2;
 const F_CENTER: u8 = 4;
+/// At most two lines, then "...".
+const F_TWO: u8 = 8;
+/// Line height of two-line text, in font sizes (Vazirmatn needs more room than Segoe).
+pub const TWO_LINE: f32 = 1.38;
 
 pub struct Text {
     dw: IDWriteFactory,
     ui_family: Vec<u16>,
+    /// The cut for big titles.
+    big_family: Vec<u16>,
     icon_family: Vec<u16>,
     vazir: Option<(IDWriteFontCollection, Vec<u16>)>,
     formats: HashMap<(u16, u16, u8), IDWriteTextFormat>,
@@ -395,6 +409,7 @@ impl Text {
         } else {
             "Segoe UI"
         };
+        let big = if has("Segoe UI Variable Display") { "Segoe UI Variable Display" } else { ui };
         let icon = if has("Segoe Fluent Icons") {
             "Segoe Fluent Icons"
         } else {
@@ -404,6 +419,7 @@ impl Text {
         Text {
             dw: dw.clone(),
             ui_family: wide(ui),
+            big_family: wide(big),
             icon_family: wide(icon),
             vazir,
             formats: HashMap::new(),
@@ -446,6 +462,8 @@ impl Text {
         unsafe {
             let fam = if flags & F_ICON != 0 {
                 &self.icon_family
+            } else if flags & F_TWO != 0 && size >= 18.0 {
+                &self.big_family
             } else {
                 &self.ui_family
             };
@@ -461,13 +479,16 @@ impl Text {
                     w!("en-us"),
                 )
                 .ok()?;
-            let _ = f.SetWordWrapping(if flags & F_WRAP != 0 {
+            let _ = f.SetWordWrapping(if flags & (F_WRAP | F_TWO) != 0 {
                 DWRITE_WORD_WRAPPING_WRAP
             } else {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             });
             if flags & F_CENTER != 0 {
                 let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+            if flags & F_TWO != 0 {
+                let _ = f.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, size * TWO_LINE, size * 1.06);
             }
             if flags & (F_ICON | F_WRAP) == 0 {
                 if let Ok(sign) = self.dw.CreateEllipsisTrimmingSign(&f) {
@@ -503,7 +524,13 @@ impl Text {
         let fmt = self.format(size, weight, flags)?;
         let ws: Vec<u16> = s.encode_utf16().collect();
         let maxw = maxw.max(1.0);
-        let maxh = if flags & F_ICON != 0 { size * 2.0 } else { 4000.0 };
+        let maxh = if flags & F_ICON != 0 {
+            size * 2.0
+        } else if flags & F_TWO != 0 {
+            size * TWO_LINE * 2.0 + 1.0
+        } else {
+            4000.0
+        };
         unsafe {
             let lay = self.dw.CreateTextLayout(&ws, &fmt, maxw, maxh).ok()?;
             let rtl = flags & F_ICON == 0 && is_rtl(s);
@@ -613,6 +640,11 @@ impl Text {
 
     pub fn layout_wrap(&mut self, s: &str, size: f32, weight: u16, maxw: f32, center: bool) -> Option<Rc<Tl>> {
         self.make(s, size, weight, F_WRAP | if center { F_CENTER } else { 0 }, maxw)
+    }
+
+    /// One or two lines for `P::draw`; with `center` its left edge is the left edge of `maxw`.
+    pub fn layout_two(&mut self, s: &str, size: f32, weight: u16, maxw: f32, center: bool) -> Option<Rc<Tl>> {
+        self.make(s, size, weight, F_TWO | if center { F_CENTER } else { 0 }, maxw)
     }
 
     pub fn icon_layout(&mut self, g: char, size: f32) -> Option<Rc<Tl>> {
@@ -1208,6 +1240,70 @@ impl<'a> P<'a> {
             unsafe {
                 b.SetOpacity(self.alpha);
                 self.dc.FillRectangle(&rect(0.0, 0.0, w, h), b);
+            }
+        }
+    }
+
+    /// Cover picture filling a rounded box; it is sent to the graphics card once.
+    pub fn cover(&mut self, art: &CoverArt, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        if self.alpha <= 0.002 || art.width == 0 || art.height == 0 || art.bgra.len() < (art.width * art.height * 4) as usize {
+            return;
+        }
+        match self.g.covers.iter().position(|c| c.0 == art.id) {
+            Some(i) => {
+                let c = self.g.covers.remove(i);
+                self.g.covers.push(c);
+            }
+            None => unsafe {
+                let Ok(bmp) = Gfx::bitmap(self.dc, art.width, art.height, DXGI_FORMAT_B8G8R8A8_UNORM, art.bgra.as_ptr(), art.width * 4) else { return };
+                let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                    interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                };
+                let Ok(b) = self.dc.CreateBitmapBrush(&bmp, Some(&props), None) else { return };
+                if self.g.covers.len() > 2 {
+                    self.g.covers.remove(0);
+                }
+                self.g.covers.push((art.id, b));
+            },
+        }
+        let Some((_, b)) = self.g.covers.last() else { return };
+        let mut m = D2D1_BRUSH_PROPERTIES::default().transform;
+        m.M11 = w / art.width as f32;
+        m.M22 = h / art.height as f32;
+        m.M31 = x;
+        m.M32 = y;
+        unsafe {
+            b.SetTransform(&m);
+            b.SetOpacity(self.alpha);
+        }
+        self.fill_brush_rr(x, y, w, h, r, b);
+    }
+
+    /// No music any more: give the memory back.
+    pub fn forget_covers(&mut self) {
+        self.g.covers.clear();
+        self.g.light = None;
+    }
+
+    /// Small picture (16 bits per channel, so soft light shows no steps) stretched over the window, with a fine grain.
+    pub fn light(&mut self, px: &[u16], gw: u32, gh: u32) {
+        let pitch = gw * 8;
+        unsafe {
+            match &self.g.light {
+                Some(b) => {
+                    let _ = b.CopyFromMemory(None, px.as_ptr() as *const _, pitch);
+                }
+                None => self.g.light = Gfx::bitmap(self.dc, gw, gh, DXGI_FORMAT_R16G16B16A16_UNORM, px.as_ptr() as *const u8, pitch).ok(),
+            }
+            let all = rect(0.0, 0.0, self.w, self.h);
+            if let Some(b) = &self.g.light {
+                self.dc.DrawBitmap(b, Some(&all), self.alpha, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            }
+            if let Some(n) = &self.g.noise {
+                n.SetOpacity(0.018 * self.alpha);
+                self.dc.FillRectangle(&all, n);
             }
         }
     }

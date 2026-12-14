@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::{c_void, OsStr};
 use std::fs;
@@ -18,13 +18,16 @@ use rust_video_player::core::paths::{
     SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS,
 };
 use rust_video_player::core::playlist::natural_cmp_ci;
+use rust_video_player::core::resume::MUSIC_RESUME_MIN_DURATION;
 use rust_video_player::core::subtitles::{
     choose_external_sub, detect_language_from_filename, discover_external_audio, discover_external_subtitles, prepare_utf8_subtitle_file,
     DiscoveredSubtitle, PreparedSubtitle,
 };
+use rust_video_player::core::tags::fallback_track_info;
 use rust_video_player::{
-    Command, FolderPlaylist, Keymap, PeriodicSaver, PlayerState, PlaylistOrderStore, ResumeStore,
-    SeekMode, Settings, SettingsStore, SubSlot, VolumeStore, WindowBounds,
+    Command, FolderPlaylist, Keymap, LrcTrack, MusicPlayOrder, PeriodicSaver, PlayMode,
+    PlayerState, PlaylistOrderStore, ResumeStore, SeekMode, Settings, SettingsStore, SubSlot,
+    TrackInfo, VolumeStore, WindowBounds,
 };
 use windows::core::{GUID, HRESULT, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
@@ -93,14 +96,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::engine::ffi::{LoadError, MpvApi};
 use crate::engine::{EngineError, EngineEvent, MpvEngine};
+use crate::music::{MusicEvent, MusicService};
 use crate::pipe::{PipeCommand, PipeServer};
 use crate::registry;
+use crate::smtc::{SmtcAction, SmtcService, SmtcUpdate};
 use crate::subs::providers::{normalize_iso_lang, normalize_langs};
 use crate::subs::{
     pick_suggestion_index, should_suggest_for_video, CachedSearch, SubsEvent, SubsService,
 };
 use crate::ui_api::{
-    HitZone, MouseButton, OnlineSubs, PaintResult, RecentItem, SearchState, SyncState, Ui, UiData,
+    HitZone, MouseButton, MusicView, OnlineSubs, PaintResult, RecentItem, SearchState, SyncState, Ui, UiData,
     UiEvent, UpdatePhase, UpdateView,
 };
 use crate::ui_host::UiHost;
@@ -119,6 +124,8 @@ const WM_APP_RUN_COMMANDS: u32 = WM_APP + 4;
 const WM_APP_RESYNC: u32 = WM_APP + 5;
 const WM_APP_SUBS_EVENT: u32 = WM_APP + 6;
 const WM_APP_UPDATE_EVENT: u32 = WM_APP + 7;
+const WM_APP_MUSIC_EVENT: u32 = WM_APP + 8;
+const WM_APP_SMTC_EVENT: u32 = WM_APP + 9;
 
 const TIMER_UI_WAKE: usize = 1;
 /// Once after the maximize animation: drop the frame styles, the sign of real full screen for other programs.
@@ -179,12 +186,27 @@ struct SavedWindowState {
     rect: RECT,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SleepInhibit {
+    Off,
+    SystemOnly,
+    DisplayAndSystem,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenNav {
+    External,
+    ManualPick,
+    Stepped,
+}
+
 struct ScanResult {
     serial: u64,
     opened_path: PathBuf,
     entries: Vec<PathBuf>,
     subtitles: Vec<(DiscoveredSubtitle, PreparedSubtitle)>,
     audio: Vec<(PathBuf, Option<String>)>,
+    lrc: Option<LrcTrack>,
 }
 
 struct App {
@@ -206,6 +228,7 @@ struct App {
     volume_store: VolumeStore,
     periodic_saver: PeriodicSaver,
     playlist: FolderPlaylist,
+    play_order: MusicPlayOrder,
     playlist_orders: PlaylistOrderStore,
     playlist_titles_cache: Vec<String>,
     data_root: PathBuf,
@@ -243,7 +266,7 @@ struct App {
     last_paint: PaintResult,
     dirty: bool,
     wake_timer_target: Option<f64>,
-    sleep_inhibited: bool,
+    sleep_inhibit: SleepInhibit,
     quit_requested: bool,
 
     scan_queue: Arc<Mutex<VecDeque<ScanResult>>>,
@@ -255,6 +278,16 @@ struct App {
     downloaded: std::collections::HashMap<String, PathBuf>,
     /// Lines the UI draws: bottom, top.
     sub_text: [String; 2],
+    music: MusicView,
+    music_svc: MusicService,
+    smtc: SmtcService,
+    music_folder_serial: u64,
+    music_folder_key: Option<String>,
+    music_tags_cache: HashMap<String, TrackInfo>,
+    music_tags_dispatched: HashSet<String>,
+    lrc: Option<LrcTrack>,
+    music_last_dir_prev: bool,
+    music_error_before_scan: bool,
     modal_depth: u32,
     in_sizemove: bool,
     pending_resize: Option<(u32, u32)>,
@@ -375,6 +408,7 @@ impl App {
             playlist: &self.playlist_titles_cache,
             update: &self.update_view,
             sub_text: &self.sub_text,
+            music: &self.music,
         }
     }
 
@@ -401,6 +435,7 @@ impl App {
             playlist: &self.playlist_titles_cache,
             update: &self.update_view,
             sub_text: &self.sub_text,
+            music: &self.music,
         };
         let cmds = self.ui.event(ev, &self.state, &data, now);
         let count = cmds.len();
@@ -441,7 +476,66 @@ impl App {
     }
 
     fn notify_state_changed(&mut self) {
+        self.sync_smtc(false);
         self.dispatch_ui_event(UiEvent::StateChanged);
+    }
+
+    fn sync_smtc(&mut self, force_timeline: bool) {
+        if !self.state.has_media() {
+            self.smtc.clear();
+            return;
+        }
+        let (title, artist, album, cover) = if self.state.music {
+            let t = if !self.music.track.title.is_empty() {
+                self.music.track.title.clone()
+            } else {
+                self.state.title.clone()
+            };
+            (
+                t,
+                self.music.track.artist.clone(),
+                self.music.track.album.clone(),
+                self.music.cover.clone(),
+            )
+        } else {
+            (self.state.title.clone(), String::new(), String::new(), None)
+        };
+        self.smtc.sync(
+            SmtcUpdate {
+                music: self.state.music,
+                title,
+                artist,
+                album,
+                cover,
+                playing: self.state.is_playing(),
+                has_next: self.state.has_next,
+                has_prev: self.state.has_prev,
+                position: self.state.position,
+                duration: self.state.duration,
+            },
+            force_timeline,
+        );
+    }
+
+    fn handle_smtc_events(&mut self) {
+        let actions = self.smtc.drain_actions();
+        if actions.is_empty() {
+            return;
+        }
+        for act in actions {
+            let cmd = match act {
+                SmtcAction::Play => Command::SetPaused { paused: false },
+                SmtcAction::Pause => Command::SetPaused { paused: true },
+                SmtcAction::Next => Command::Next,
+                SmtcAction::Prev => Command::Prev,
+                SmtcAction::Stop => Command::CloseVideo,
+                SmtcAction::Seek(seconds) => Command::SeekAbs {
+                    seconds,
+                    mode: SeekMode::Exact,
+                },
+            };
+            self.execute_command_inner(cmd);
+        }
     }
 
     fn paint_now(&mut self, vsync: bool) {
@@ -528,17 +622,24 @@ impl App {
     }
 
     fn update_sleep_inhibition(&mut self) {
-        let want = self.state.is_playing();
-        if want != self.sleep_inhibited {
-            self.sleep_inhibited = want;
-            unsafe {
-                if want {
-                    SetThreadExecutionState(
-                        ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED,
-                    );
-                } else {
-                    SetThreadExecutionState(ES_CONTINUOUS);
+        let want = if !self.state.is_playing() {
+            SleepInhibit::Off
+        } else if self.state.music {
+            SleepInhibit::SystemOnly
+        } else {
+            SleepInhibit::DisplayAndSystem
+        };
+        if want != self.sleep_inhibit {
+            self.sleep_inhibit = want;
+            let flags = match want {
+                SleepInhibit::Off => ES_CONTINUOUS,
+                SleepInhibit::SystemOnly => ES_CONTINUOUS | ES_SYSTEM_REQUIRED,
+                SleepInhibit::DisplayAndSystem => {
+                    ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
                 }
+            };
+            unsafe {
+                SetThreadExecutionState(flags);
             }
         }
     }
@@ -569,6 +670,9 @@ impl App {
         for (path, position, duration) in candidates {
             if kept.len() >= MAX_RECENTS {
                 break;
+            }
+            if is_audio_path(&path) && duration < MUSIC_RESUME_MIN_DURATION {
+                continue;
             }
             // A network drive that is gone answers after many seconds: trust the list there.
             if crate::engine::is_network_path(&path) || path.is_file() {
@@ -608,6 +712,9 @@ impl App {
             return;
         };
         if self.current_file_size == 0 || self.state.duration <= 0.0 {
+            return;
+        }
+        if self.state.music && self.state.duration < MUSIC_RESUME_MIN_DURATION {
             return;
         }
         self.resume_store.record(
@@ -660,11 +767,15 @@ impl App {
             self.notify_state_changed();
             return;
         }
-        if is_audio_path(&input_path) && self.current_file.is_some() {
-            let _ = self.add_audio_file(input_path);
-            return;
+        // `Film.fa.mka` opened over `Film.mkv` is its sound track; every other song simply plays.
+        if is_audio_path(&input_path) && !self.state.music {
+            let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if self.current_file.as_deref().is_some_and(|film| stem(&input_path).starts_with(&stem(film))) {
+                let _ = self.add_audio_file(input_path);
+                return;
+            }
         }
-        self.open_file_with_opts(input_path, None, false, false);
+        self.open_file_internal(input_path, None, false, false, OpenNav::ManualPick);
     }
 
     fn open_file_with_opts(
@@ -674,17 +785,41 @@ impl App {
         start_paused: bool,
         from_after_update: bool,
     ) {
+        self.open_file_internal(
+            input_path,
+            start_override,
+            start_paused,
+            from_after_update,
+            OpenNav::External,
+        );
+    }
+
+    fn open_file_internal(
+        &mut self,
+        input_path: PathBuf,
+        start_override: Option<f64>,
+        start_paused: bool,
+        from_after_update: bool,
+        nav: OpenNav,
+    ) {
         self.pending_subs.clear();
         self.explicit_sub_for_open = None;
         self.pending_audio.clear();
         self.sub_text = Default::default();
-        // Support dropping or passing a folder: open its first video (saved order if any, else natural).
+        self.lrc = None;
+        self.music_error_before_scan = false;
+        if nav != OpenNav::Stepped {
+            self.music_last_dir_prev = false;
+        }
+        // Support dropping or passing a folder: open its first video, or its first song when it has no video.
         let path = if input_path.is_dir() {
-            let saved = self.playlist_orders.get_order(&input_path);
-            match first_video_in_dir(&input_path, saved) {
+            let saved_video = self.playlist_orders.get_order_for(&input_path, false);
+            let saved_music = self.playlist_orders.get_order_for(&input_path, true);
+            match first_media_in_dir(&input_path, saved_video, saved_music) {
                 Some(first) => first,
                 None => {
-                    self.state.error = Some("No playable video files found in this folder.".into());
+                    self.state.error =
+                        Some("No playable video or music files found in this folder.".into());
                     self.notify_state_changed();
                     return;
                 }
@@ -706,11 +841,14 @@ impl App {
             }
         }
 
+        let is_music = is_audio_path(&path);
+        let was_music = self.state.music;
         let file_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let resume_pos = if start_override.is_some() {
             start_override.filter(|p| p.is_finite() && *p > 0.0)
         } else if self.settings_store.get().remember_position && file_size > 0 {
-            self.resume_store.lookup(&path, file_size)
+            self.resume_store
+                .lookup_for_media(&path, file_size, is_music)
         } else {
             None
         };
@@ -720,7 +858,7 @@ impl App {
         self.current_file = Some(path.clone());
         self.current_file_size = file_size;
         self.pending_fit_to_video =
-            !from_after_update && self.settings_store.get().fit_window_to_video;
+            !is_music && !from_after_update && self.settings_store.get().fit_window_to_video;
         self.periodic_saver.reset(self.clock.now_secs());
         self.file_loaded_for_open = false;
         self.scan_done_for_open = false;
@@ -732,14 +870,67 @@ impl App {
         let title = display_title(&path);
         self.state
             .reset_for_new_file(path.to_string_lossy().into_owned(), title);
+        self.state.music = is_music;
         self.state.position = resume_pos.unwrap_or(0.0);
         self.state.sub_delay = 0.0;
         self.state.sub_delay_top = 0.0;
         self.state.paused = start_paused;
-        let target_vol = self
-            .volume_store
-            .lookup(&path)
-            .unwrap_or_else(|| self.settings_store.get().volume);
+        if is_music {
+            let new_folder_key = path.parent().map(normalize_path_key);
+            let same_music_folder = was_music && new_folder_key == self.music_folder_key;
+            if !same_music_folder {
+                self.music_folder_serial = self.music_folder_serial.wrapping_add(1);
+                self.music_folder_key = new_folder_key;
+                self.music_tags_cache.clear();
+                self.music_tags_dispatched.clear();
+                self.music_svc.cancel_playlist_tags();
+            }
+            let spectrum = self
+                .music_svc
+                .start_song(self.open_serial, path.clone(), resume_pos);
+            let initial_track = self
+                .music_tags_cache
+                .get(&normalize_path_key(&path))
+                .cloned()
+                .unwrap_or_else(|| fallback_track_info(&path));
+            let kept_tracks = if same_music_folder {
+                std::mem::take(&mut self.music.tracks)
+            } else {
+                Vec::new()
+            };
+            self.music = MusicView {
+                serial: self.open_serial,
+                track: initial_track,
+                cover: None,
+                cover_done: false,
+                spectrum: Some(spectrum),
+                tracks: kept_tracks,
+            };
+            if self.state.has_custom_video_scale() {
+                self.state.video_zoom = 1.0;
+                self.state.video_scale_x = 1.0;
+                self.state.video_scale_y = 1.0;
+                if let Some(ref mut engine) = self.engine {
+                    engine.set_video_transform(1.0, 1.0, 1.0);
+                }
+            }
+        } else {
+            self.music_svc.cancel_song();
+            self.music_svc.cancel_playlist_tags();
+            self.music_folder_serial = self.music_folder_serial.wrapping_add(1);
+            self.music_folder_key = None;
+            self.music_tags_cache.clear();
+            self.music_tags_dispatched.clear();
+            self.music = MusicView::default();
+            self.play_order.reset();
+        }
+        let target_vol = if is_music {
+            self.settings_store.get().music_volume
+        } else {
+            self.volume_store
+                .lookup(&path)
+                .unwrap_or_else(|| self.settings_store.get().volume)
+        };
         self.state.volume = target_vol;
         if let Some(ref mut engine) = self.engine {
             engine.set_volume(target_vol);
@@ -747,12 +938,27 @@ impl App {
 
         if self.playlist.is_scanned() && self.playlist.same_folder(&path) {
             let _ = self.playlist.set_current(&path);
+            if is_music {
+                if nav == OpenNav::ManualPick {
+                    if let Some(idx) = self.playlist.current_index() {
+                        self.play_order.on_manual_pick(self.playlist.items(), idx);
+                    }
+                } else if !was_music {
+                    self.play_order
+                        .sync_playlist(self.playlist.items(), self.playlist.current_index());
+                }
+            }
             self.sync_playlist_state();
         } else {
             self.playlist = FolderPlaylist::from_placeholder(path.clone());
+            if is_music {
+                self.play_order
+                    .sync_playlist(self.playlist.items(), self.playlist.current_index());
+            }
             self.rebuild_playlist_titles();
             self.sync_playlist_state();
         }
+        self.sync_music_loop_file();
 
         if let Some(ref mut engine) = self.engine {
             if let Err(err_msg) = engine.open_file(&path, resume_pos, start_paused) {
@@ -770,7 +976,7 @@ impl App {
         self.update_sleep_inhibition();
         self.notify_state_changed();
 
-        // Spawn non-blocking background scan for folder playlist + external subtitles.
+        // Spawn non-blocking background scan for folder playlist + external subtitles / LRC lyrics.
         let serial = self.open_serial;
         let scan_path = path;
         let cache_dir = subtitle_cache_dir(&self.data_root);
@@ -780,14 +986,23 @@ impl App {
             .name("rvp-scan".into())
             .spawn(move || {
                 let entries = FolderPlaylist::scan_folder_entries(&scan_path);
-                let discovered = discover_external_subtitles(&scan_path);
-                let audio = discover_external_audio(&scan_path);
-                let mut prepared = Vec::with_capacity(discovered.len());
-                for sub in discovered {
-                    if let Ok(prep) = prepare_utf8_subtitle_file(&sub.path, &cache_dir) {
-                        prepared.push((sub, prep));
+                let (prepared, audio, lrc) = if is_music {
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        LrcTrack::load_beside_audio(&scan_path),
+                    )
+                } else {
+                    let discovered = discover_external_subtitles(&scan_path);
+                    let audio = discover_external_audio(&scan_path);
+                    let mut prepared = Vec::with_capacity(discovered.len());
+                    for sub in discovered {
+                        if let Ok(prep) = prepare_utf8_subtitle_file(&sub.path, &cache_dir) {
+                            prepared.push((sub, prep));
+                        }
                     }
-                }
+                    (prepared, audio, None)
+                };
                 {
                     let mut guard = match queue.lock() {
                         Ok(g) => g,
@@ -799,6 +1014,7 @@ impl App {
                         entries,
                         subtitles: prepared,
                         audio,
+                        lrc,
                     });
                 }
                 unsafe {
@@ -818,6 +1034,18 @@ impl App {
         self.explicit_sub_for_open = None;
         self.pending_audio.clear();
         self.sub_text = Default::default();
+        self.lrc = None;
+        self.music_svc.cancel_song();
+        self.music_svc.cancel_playlist_tags();
+        self.smtc.clear();
+        self.music_folder_serial = self.music_folder_serial.wrapping_add(1);
+        self.music_folder_key = None;
+        self.music_tags_cache.clear();
+        self.music_tags_dispatched.clear();
+        self.music = MusicView::default();
+        self.music_last_dir_prev = false;
+        self.music_error_before_scan = false;
+        self.play_order.reset();
         self.save_current_resume(true);
         self.flush_volumes();
         let default_vol = self.settings_store.get().volume;
@@ -863,6 +1091,7 @@ impl App {
         self.state.playlist_count = 0;
         self.state.has_prev = false;
         self.state.has_next = false;
+        self.state.music = false;
 
         self.update_window_title();
         self.update_sleep_inhibition();
@@ -879,13 +1108,200 @@ impl App {
             .collect();
     }
 
+    fn rebuild_music_playlist_tracks(&mut self) {
+        if !self.state.music {
+            self.music.tracks.clear();
+            return;
+        }
+        let items = self.playlist.items();
+        let mut last_loaded = None;
+        for (i, p) in items.iter().enumerate() {
+            if self.music_tags_cache.contains_key(&normalize_path_key(p)) {
+                last_loaded = Some(i);
+            }
+        }
+        let Some(end) = last_loaded else {
+            self.music.tracks.clear();
+            return;
+        };
+        self.music.tracks = items[..=end]
+            .iter()
+            .map(|p| {
+                self.music_tags_cache
+                    .get(&normalize_path_key(p))
+                    .cloned()
+                    .unwrap_or_else(|| fallback_track_info(p))
+            })
+            .collect();
+    }
+
+    fn handle_music_events(&mut self) {
+        let events = self.music_svc.drain_events();
+        if events.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for ev in events {
+            match ev {
+                MusicEvent::TrackReady { serial, mut track } => {
+                    if serial != self.open_serial || !self.state.music {
+                        continue;
+                    }
+                    if track.duration.is_none() && self.state.duration > 0.0 {
+                        track.duration = Some(self.state.duration);
+                    }
+                    self.music.track = track;
+                    changed = true;
+                }
+                MusicEvent::CoverReady { serial, cover } => {
+                    if serial != self.open_serial || !self.state.music {
+                        continue;
+                    }
+                    self.music.cover = cover;
+                    self.music.cover_done = true;
+                    changed = true;
+                }
+                MusicEvent::PlaylistTagsBatch {
+                    folder_serial,
+                    items,
+                } => {
+                    if folder_serial != self.music_folder_serial || !self.state.music {
+                        continue;
+                    }
+                    for (path, info) in items {
+                        self.music_tags_cache
+                            .insert(normalize_path_key(&path), info);
+                    }
+                    self.rebuild_music_playlist_tracks();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.notify_state_changed();
+        }
+    }
+
+    fn sync_music_loop_file(&mut self) {
+        let want = self.state.music
+            && (self.state.play_mode == PlayMode::RepeatOne
+                || (self.playlist.is_scanned() && self.playlist.len() == 1));
+        if let Some(ref mut eng) = self.engine {
+            eng.set_loop_file(want);
+        }
+    }
+
+    fn update_lrc_line(&mut self) -> bool {
+        if !self.state.music {
+            return false;
+        }
+        let next = match self.lrc.as_ref() {
+            Some(track) => track.line_at(self.state.position - self.state.sub_delay),
+            None => "",
+        };
+        if self.sub_text[0] != next {
+            self.sub_text[0].clear();
+            self.sub_text[0].push_str(next);
+            true
+        } else {
+            false
+        }
+    }
+
     fn sync_playlist_state(&mut self) {
         self.state.playlist_index = self.playlist.current_index();
         self.state.playlist_count = self.playlist.len();
-        self.state.has_prev = self.playlist.has_prev();
-        self.state.has_next = self.playlist.has_next();
-        self.next_title_cache = self.playlist.next_path().map(display_title);
-        self.prev_title_cache = self.playlist.prev_path().map(display_title);
+        if self.state.music {
+            let items = self.playlist.items();
+            let cur = self.playlist.current_index();
+            let next_idx = self.play_order.peek_next(items, cur);
+            let prev_idx = self.play_order.peek_prev(items, cur);
+            self.state.has_next = next_idx.is_some();
+            self.state.has_prev = prev_idx.is_some();
+            self.next_title_cache = next_idx.and_then(|i| items.get(i)).map(|p| display_title(p));
+            self.prev_title_cache = prev_idx.and_then(|i| items.get(i)).map(|p| display_title(p));
+        } else {
+            self.state.has_prev = self.playlist.has_prev();
+            self.state.has_next = self.playlist.has_next();
+            self.next_title_cache = self.playlist.next_path().map(display_title);
+            self.prev_title_cache = self.playlist.prev_path().map(display_title);
+        }
+    }
+
+    fn step_music_next(&mut self) {
+        let target = self
+            .play_order
+            .step_next(self.playlist.items(), self.playlist.current_index());
+        if let Some(idx) = target {
+            if let Some(path) = self.playlist.get(idx).map(Path::to_path_buf) {
+                self.music_last_dir_prev = false;
+                self.open_file_internal(path, None, false, false, OpenNav::Stepped);
+            }
+        }
+    }
+
+    fn step_music_prev(&mut self) {
+        let target = self
+            .play_order
+            .step_prev(self.playlist.items(), self.playlist.current_index());
+        if let Some(idx) = target {
+            if let Some(path) = self.playlist.get(idx).map(Path::to_path_buf) {
+                self.music_last_dir_prev = true;
+                self.open_file_internal(path, None, false, false, OpenNav::Stepped);
+            }
+        }
+    }
+
+    fn advance_music_eof(&mut self) {
+        let cur = self.playlist.current_index();
+        let target = self.play_order.step_eof(self.playlist.items(), cur);
+        let Some(idx) = target else {
+            return;
+        };
+        if Some(idx) == cur {
+            self.state.eof_reached = false;
+            self.state.paused = false;
+            self.state.position = 0.0;
+            if let Some(ref mut eng) = self.engine {
+                eng.seek_abs(0.0, SeekMode::Exact);
+                eng.set_paused(false);
+            }
+            self.update_lrc_line();
+            self.update_sleep_inhibition();
+            self.notify_state_changed();
+            return;
+        }
+        if let Some(path) = self.playlist.get(idx).map(Path::to_path_buf) {
+            self.music_last_dir_prev = false;
+            self.open_file_internal(path, None, false, false, OpenNav::Stepped);
+        }
+    }
+
+    fn try_skip_broken_music(&mut self) -> bool {
+        if !self.state.music {
+            return false;
+        }
+        if !self.playlist.is_scanned() {
+            let _ = self.play_order.step_on_error(
+                self.playlist.items(),
+                self.playlist.current_index(),
+                self.music_last_dir_prev,
+            );
+            self.music_error_before_scan = true;
+            return false;
+        }
+        let target = self.play_order.step_on_error(
+            self.playlist.items(),
+            self.playlist.current_index(),
+            self.music_last_dir_prev,
+        );
+        if let Some(idx) = target {
+            if let Some(path) = self.playlist.get(idx).map(Path::to_path_buf) {
+                self.open_file_internal(path, None, false, false, OpenNav::Stepped);
+                return true;
+            }
+        }
+        false
     }
 
     fn handle_scan_ready(&mut self) {
@@ -902,16 +1318,43 @@ impl App {
             if res.serial != self.open_serial || self.current_file.is_none() {
                 continue;
             }
+            let is_music = is_audio_path(&res.opened_path);
             let saved_order = res
                 .opened_path
                 .parent()
-                .and_then(|dir| self.playlist_orders.get_order(dir))
+                .and_then(|dir| self.playlist_orders.get_order_for(dir, is_music))
                 .map(|s| s.to_vec());
             self.playlist
                 .merge_scan(res.entries, &res.opened_path, saved_order.as_deref());
+            if self.state.music {
+                self.play_order
+                    .sync_playlist(self.playlist.items(), self.playlist.current_index());
+                self.sync_music_loop_file();
+                self.lrc = res.lrc;
+                self.update_lrc_line();
+                let mut to_read = Vec::new();
+                for p in self.playlist.items() {
+                    let key = normalize_path_key(p);
+                    if self.music_tags_dispatched.insert(key) {
+                        to_read.push(p.clone());
+                    }
+                }
+                if !to_read.is_empty() {
+                    self.music_svc
+                        .start_playlist_tags(self.music_folder_serial, to_read);
+                }
+                self.rebuild_music_playlist_tracks();
+            }
             self.rebuild_playlist_titles();
             self.sync_playlist_state();
             changed = true;
+
+            if self.music_error_before_scan && self.state.music && self.state.error.is_some() {
+                self.music_error_before_scan = false;
+                if self.try_skip_broken_music() {
+                    return;
+                }
+            }
 
             self.discovered_sub_langs = res
                 .subtitles
@@ -1174,6 +1617,9 @@ impl App {
         if let Some(ref mut eng) = self.engine {
             eng.set_sub_delay_in(slot, clamped);
         }
+        if self.state.music && slot == SubSlot::Bottom {
+            self.update_lrc_line();
+        }
         self.notify_state_changed();
     }
 
@@ -1218,6 +1664,9 @@ impl App {
     }
 
     fn start_online_search(&mut self, quiet: bool) {
+        if self.state.music {
+            return;
+        }
         let Some(video_path) = self.current_file.clone() else {
             return;
         };
@@ -1404,7 +1853,8 @@ impl App {
     }
 
     fn maybe_start_quiet_suggestion(&mut self) {
-        if self.suggestion_checked_for_open
+        if self.state.music
+            || self.suggestion_checked_for_open
             || self.manual_search_started_for_open
             || !self.file_loaded_for_open
             || !self.scan_done_for_open
@@ -1857,6 +2307,7 @@ impl App {
 
         let mut changed = false;
         let mut trigger_auto_next = false;
+        let mut trigger_music_error_skip = false;
         let mut trigger_ready_update = false;
         let mut fit_video_size: Option<(u32, u32)> = None;
 
@@ -1873,6 +2324,13 @@ impl App {
                 }
                 EngineEvent::FileLoaded => {
                     self.file_loaded_for_open = true;
+                    if self.state.music {
+                        self.state.loading = false;
+                        self.music_error_before_scan = false;
+                        self.music_last_dir_prev = false;
+                        self.play_order.mark_loaded();
+                        self.update_lrc_line();
+                    }
                     retry_subs = true;
                     changed = true;
                 }
@@ -1889,6 +2347,9 @@ impl App {
                     self.state.loading = false;
                     if let Some(msg) = error {
                         self.state.error = Some(msg);
+                        if self.state.music {
+                            trigger_music_error_skip = true;
+                        }
                     }
                     if eof {
                         self.state.eof_reached = true;
@@ -1897,7 +2358,9 @@ impl App {
                             self.save_resume_now();
                             self.rebuild_recents();
                         }
-                        if self.update.ready_installer().is_some() {
+                        if self.state.music {
+                            trigger_auto_next = true;
+                        } else if self.update.ready_installer().is_some() {
                             trigger_ready_update = true;
                         } else if self.settings_store.get().auto_next
                             && self.playlist.has_next()
@@ -1914,6 +2377,10 @@ impl App {
                     if (self.state.position - pos).abs() > 0.01 {
                         self.state.position = pos.max(0.0);
                         pos_changed = true;
+                        if self.update_lrc_line() {
+                            changed = true;
+                        }
+                        self.sync_smtc(false);
                     }
                     if self.state.is_playing() {
                         let now = self.clock.now_secs();
@@ -1925,6 +2392,9 @@ impl App {
                 }
                 EngineEvent::Duration(dur) => {
                     self.state.duration = dur.max(0.0);
+                    if self.state.music && dur > 0.0 && self.music.track.duration.is_none() {
+                        self.music.track.duration = Some(dur);
+                    }
                     changed = true;
                 }
                 EngineEvent::Paused(paused) => {
@@ -1984,7 +2454,9 @@ impl App {
                                 self.save_resume_now();
                                 self.rebuild_recents();
                             }
-                            if self.update.ready_installer().is_some() {
+                            if self.state.music {
+                                trigger_auto_next = true;
+                            } else if self.update.ready_installer().is_some() {
                                 trigger_ready_update = true;
                             } else if self.settings_store.get().auto_next
                                 && self.playlist.has_next()
@@ -2002,6 +2474,9 @@ impl App {
                     changed = true;
                 }
                 EngineEvent::SubText { slot, text } => {
+                    if self.state.music && slot == SubSlot::Bottom && self.lrc.is_some() {
+                        continue;
+                    }
                     let cur = &mut self.sub_text[slot as usize];
                     if *cur != text {
                         *cur = text;
@@ -2009,16 +2484,23 @@ impl App {
                     }
                 }
                 EngineEvent::VideoSize(sz) => {
-                    self.state.video_size = sz;
-                    if self.pending_fit_to_video {
-                        if let Some(v) = sz {
-                            if v.width > 0 && v.height > 0 {
-                                self.pending_fit_to_video = false;
-                                fit_video_size = Some((v.width, v.height));
+                    if self.state.music {
+                        if self.state.video_size.is_some() {
+                            self.state.video_size = None;
+                            changed = true;
+                        }
+                    } else {
+                        self.state.video_size = sz;
+                        if self.pending_fit_to_video {
+                            if let Some(v) = sz {
+                                if v.width > 0 && v.height > 0 {
+                                    self.pending_fit_to_video = false;
+                                    fit_video_size = Some((v.width, v.height));
+                                }
                             }
                         }
+                        changed = true;
                     }
-                    changed = true;
                 }
                 EngineEvent::MediaTitle(title) => {
                     if !title.trim().is_empty() && self.current_file.is_some() {
@@ -2052,19 +2534,25 @@ impl App {
             self.notify_state_changed();
         }
 
+        if trigger_music_error_skip && self.try_skip_broken_music() {
+            return;
+        }
+
         if trigger_ready_update && self.maybe_install_ready_update() {
             return;
         }
 
         if trigger_auto_next {
-            if let Some(next_path) = self.playlist.next_path().map(Path::to_path_buf) {
-                self.open_file(next_path);
+            if self.state.music {
+                self.advance_music_eof();
+            } else if let Some(next_path) = self.playlist.next_path().map(Path::to_path_buf) {
+                self.open_file_internal(next_path, None, false, false, OpenNav::Stepped);
             }
         }
     }
 
     fn fit_window_to_video(&mut self, video_w: u32, video_h: u32) {
-        if self.hidden || self.state.fullscreen || video_w == 0 || video_h == 0 {
+        if self.state.music || self.hidden || self.state.fullscreen || video_w == 0 || video_h == 0 {
             return;
         }
         if unsafe { IsZoomed(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() } {
@@ -2581,8 +3069,46 @@ impl App {
             }
             PipeCommand::State => {
                 self.poll_engine();
-                serde_json::to_string(&self.state)
-                    .unwrap_or_else(|_| r#"{"ok":false,"error":"serialize failed"}"#.to_string())
+                self.handle_music_events();
+                match serde_json::to_value(&self.state) {
+                    Ok(serde_json::Value::Object(mut map)) => {
+                        map.insert("next_title".into(), serde_json::json!(self.next_title_cache));
+                        map.insert("prev_title".into(), serde_json::json!(self.prev_title_cache));
+                        let sleep_str = match self.sleep_inhibit {
+                            SleepInhibit::Off => "off",
+                            SleepInhibit::SystemOnly => "system",
+                            SleepInhibit::DisplayAndSystem => "display",
+                        };
+                        map.insert("sleep_inhibit".into(), serde_json::json!(sleep_str));
+                        map.insert("music_title".into(), serde_json::json!(self.music.track.title));
+                        map.insert("music_artist".into(), serde_json::json!(self.music.track.artist));
+                        map.insert("music_album".into(), serde_json::json!(self.music.track.album));
+                        map.insert("music_cover_done".into(), serde_json::json!(self.music.cover_done));
+                        map.insert(
+                            "music_cover_size".into(),
+                            serde_json::json!(self.music.cover.as_ref().map(|c| [c.width, c.height])),
+                        );
+                        map.insert(
+                            "music_cover_colors".into(),
+                            serde_json::json!(self.music.cover.as_ref().map(|c| c.colors)),
+                        );
+                        map.insert(
+                            "music_spectrum_secs".into(),
+                            serde_json::json!(self
+                                .music
+                                .spectrum
+                                .as_ref()
+                                .map(|s| s.seconds())
+                                .unwrap_or(0.0)),
+                        );
+                        map.insert(
+                            "music_playlist_tags".into(),
+                            serde_json::json!(self.music.tracks.len()),
+                        );
+                        serde_json::Value::Object(map).to_string()
+                    }
+                    _ => r#"{"ok":false,"error":"serialize failed"}"#.to_string(),
+                }
             }
             PipeCommand::Tracks => {
                 self.poll_engine();
@@ -2640,6 +3166,14 @@ impl App {
             }
             PipeCommand::Prev => {
                 self.execute_command_inner(Command::Prev);
+                r#"{"ok":true}"#.to_string()
+            }
+            PipeCommand::PlayMode(mode) => {
+                self.execute_command_inner(Command::SetPlayMode { mode });
+                serde_json::json!({ "ok": true, "play_mode": self.state.play_mode }).to_string()
+            }
+            PipeCommand::Close => {
+                self.execute_command_inner(Command::CloseVideo);
                 r#"{"ok":true}"#.to_string()
             }
             PipeCommand::PlMove { from, to } => {
@@ -2893,6 +3427,8 @@ impl App {
                     eng.seek_abs(seconds, mode);
                 }
                 self.state.position = seconds.max(0.0);
+                self.update_lrc_line();
+                self.sync_smtc(true);
                 self.notify_state_changed();
             }
             Command::SeekRel { seconds, mode } => {
@@ -2910,7 +3446,10 @@ impl App {
             Command::SetVolume { volume } => {
                 let v = clamp_volume(volume);
                 self.state.volume = v;
-                if let Some(ref path) = self.current_file {
+                if self.state.music {
+                    self.settings_store.get_mut().music_volume = v;
+                    self.schedule_settings_save();
+                } else if let Some(ref path) = self.current_file {
                     let def = self.settings_store.get().volume;
                     self.volume_store.record(path, v, def);
                     if self.volume_store.is_dirty() {
@@ -2925,7 +3464,10 @@ impl App {
             Command::AdjustVolume { delta } => {
                 let v = clamp_volume(self.state.volume + delta);
                 self.state.volume = v;
-                if let Some(ref path) = self.current_file {
+                if self.state.music {
+                    self.settings_store.get_mut().music_volume = v;
+                    self.schedule_settings_save();
+                } else if let Some(ref path) = self.current_file {
                     let def = self.settings_store.get().volume;
                     self.volume_store.record(path, v, def);
                     if self.volume_store.is_dirty() {
@@ -3002,7 +3544,11 @@ impl App {
                 let _ = self.add_sub_file_in(slot, path);
             }
             Command::AddAudioFile { path } => {
-                let _ = self.add_audio_file(path);
+                if self.current_file.is_none() || self.state.music {
+                    self.open_file_internal(path, None, false, false, OpenNav::ManualPick);
+                } else {
+                    let _ = self.add_audio_file(path);
+                }
             }
             Command::SwapSubs => {
                 self.swap_subs();
@@ -3020,26 +3566,42 @@ impl App {
                 }
             }
             Command::Next => {
-                if let Some(next_path) = self.playlist.next_path().map(Path::to_path_buf) {
-                    self.open_file(next_path);
+                if self.state.music {
+                    self.step_music_next();
+                } else if let Some(next_path) = self.playlist.next_path().map(Path::to_path_buf) {
+                    self.open_file_internal(next_path, None, false, false, OpenNav::Stepped);
                 }
             }
             Command::Prev => {
-                if let Some(prev_path) = self.playlist.prev_path().map(Path::to_path_buf) {
-                    self.open_file(prev_path);
+                if self.state.music {
+                    self.step_music_prev();
+                } else if let Some(prev_path) = self.playlist.prev_path().map(Path::to_path_buf) {
+                    self.open_file_internal(prev_path, None, false, false, OpenNav::Stepped);
                 }
             }
             Command::PlayPlaylistIndex { index } => {
                 if let Some(p) = self.playlist.get(index).map(Path::to_path_buf) {
-                    self.open_file(p);
+                    self.open_file_internal(p, None, false, false, OpenNav::ManualPick);
                 }
             }
             Command::PlaylistMove { from, to } => {
                 if self.playlist.move_item(from, to) {
                     if let Some(dir) = self.playlist.folder().map(Path::to_path_buf) {
-                        if let Some(bytes) = self.playlist_orders.set_order_in_memory(&dir, self.playlist.file_names()) {
-                            disk_job(DiskJob::Write(self.playlist_orders.path().to_path_buf(), bytes));
+                        if let Some(bytes) = self.playlist_orders.set_order_for_in_memory(
+                            &dir,
+                            self.playlist.is_music(),
+                            self.playlist.file_names(),
+                        ) {
+                            disk_job(DiskJob::Write(
+                                self.playlist_orders.path().to_path_buf(),
+                                bytes,
+                            ));
                         }
+                    }
+                    if self.state.music {
+                        self.play_order
+                            .sync_playlist(self.playlist.items(), self.playlist.current_index());
+                        self.rebuild_music_playlist_tracks();
                     }
                     self.rebuild_playlist_titles();
                     self.sync_playlist_state();
@@ -3049,9 +3611,20 @@ impl App {
             Command::PlaylistSort => {
                 self.playlist.sort_natural();
                 if let Some(dir) = self.playlist.folder().map(Path::to_path_buf) {
-                    if let Some(bytes) = self.playlist_orders.forget_folder_in_memory(&dir) {
-                        disk_job(DiskJob::Write(self.playlist_orders.path().to_path_buf(), bytes));
+                    if let Some(bytes) = self
+                        .playlist_orders
+                        .forget_folder_for_in_memory(&dir, self.playlist.is_music())
+                    {
+                        disk_job(DiskJob::Write(
+                            self.playlist_orders.path().to_path_buf(),
+                            bytes,
+                        ));
                     }
+                }
+                if self.state.music {
+                    self.play_order
+                        .sync_playlist(self.playlist.items(), self.playlist.current_index());
+                    self.rebuild_music_playlist_tracks();
                 }
                 self.rebuild_playlist_titles();
                 self.sync_playlist_state();
@@ -3116,6 +3689,9 @@ impl App {
                 self.open_app_folder();
             }
             Command::SubsSearch => {
+                if self.state.music {
+                    return;
+                }
                 if let Some(ref vp) = self.current_file.clone() {
                     let langs = normalize_langs(&self.settings_store.get().preferred_sub_langs);
                     if !self.online.notes.is_empty() || matches!(self.online.search, SearchState::Failed(_)) {
@@ -3125,12 +3701,17 @@ impl App {
                 self.start_online_search(false);
             }
             Command::SubsDownload { index, slot } => {
-                self.start_online_download(index, slot);
+                if !self.state.music {
+                    self.start_online_download(index, slot);
+                }
             }
             Command::SubsToggleLang { lang } => {
                 self.toggle_sub_lang(lang);
             }
             Command::SubsAcceptSuggestion => {
+                if self.state.music {
+                    return;
+                }
                 if let Some(idx) = self.online.suggestion.take() {
                     let slot = if self.state.selected_subtitle().is_some() {
                         SubSlot::Top
@@ -3146,7 +3727,9 @@ impl App {
                 }
             }
             Command::SubsAutoSync { slot } => {
-                self.start_auto_sync(slot, None);
+                if !self.state.music {
+                    self.start_auto_sync(slot, None);
+                }
             }
             Command::SubsCancelSync => {
                 self.subs.cancel_sync();
@@ -3199,11 +3782,28 @@ impl App {
                     }
                 }
             }
+            Command::SetPlayMode { mode } => {
+                self.state.play_mode = mode;
+                self.settings_store.get_mut().play_mode = mode;
+                self.save_settings_now();
+                if self.state.music {
+                    self.play_order
+                        .set_mode(mode, self.playlist.items(), self.playlist.current_index());
+                    self.sync_music_loop_file();
+                    self.sync_playlist_state();
+                } else {
+                    self.play_order.set_mode(mode, &[], None);
+                }
+                self.notify_state_changed();
+            }
             Command::SetVideoTransform {
                 zoom,
                 scale_x,
                 scale_y,
             } => {
+                if self.state.music {
+                    return;
+                }
                 let z = clamp_video_scale(zoom);
                 let sx = clamp_video_scale(scale_x);
                 let sy = clamp_video_scale(scale_y);
@@ -3227,14 +3827,22 @@ impl App {
 
     fn apply_updated_settings(&mut self, next: Settings) {
         let old_default_vol = self.settings_store.get().volume;
+        let old_music_vol = self.settings_store.get().music_volume;
+        let old_play_mode = self.settings_store.get().play_mode;
         self.settings_store.replace(next);
         self.save_settings_now();
         let saved = self.settings_store.get().clone();
 
         self.state.theme = saved.theme_id.clone();
         self.state.muted = saved.muted;
-        let default_vol_changed = (old_default_vol - saved.volume).abs() >= 0.5;
-        if default_vol_changed {
+        if self.state.music {
+            if (old_music_vol - saved.music_volume).abs() >= 0.5 {
+                self.state.volume = saved.music_volume;
+                if let Some(ref mut eng) = self.engine {
+                    eng.set_volume(saved.music_volume);
+                }
+            }
+        } else if (old_default_vol - saved.volume).abs() >= 0.5 {
             let has_override = self
                 .current_file
                 .as_deref()
@@ -3244,6 +3852,20 @@ impl App {
                 if let Some(ref mut eng) = self.engine {
                     eng.set_volume(saved.volume);
                 }
+            }
+        }
+        if old_play_mode != saved.play_mode {
+            self.state.play_mode = saved.play_mode;
+            if self.state.music {
+                self.play_order.set_mode(
+                    saved.play_mode,
+                    self.playlist.items(),
+                    self.playlist.current_index(),
+                );
+                self.sync_music_loop_file();
+                self.sync_playlist_state();
+            } else {
+                self.play_order.set_mode(saved.play_mode, &[], None);
             }
         }
         self.apply_always_on_top(saved.always_on_top);
@@ -3378,8 +4000,14 @@ pub fn run(
         if d == 0 { 96.0 } else { d as f32 }
     };
 
-    // libmpv and our own D3D device start side by side. With a file to open, the video output opens now too.
-    let preopen_vo = initial_path.is_some() || after_state.as_ref().is_some_and(|a| a.path.is_some());
+    // libmpv and our own D3D device start side by side. With a video to open, the video output opens now too.
+    let preopen_vo = initial_path
+        .as_ref()
+        .is_some_and(|p| !is_audio_path(p))
+        || after_state
+            .as_ref()
+            .and_then(|a| a.path.as_deref())
+            .is_some_and(|p| !is_audio_path(Path::new(p)));
     let engine_job = {
         let settings = settings_store.get().clone();
         let cache = shader_cache_dir(&data_root);
@@ -3396,6 +4024,8 @@ pub fn run(
     state.muted = settings_store.get().muted;
     state.always_on_top = settings_store.get().always_on_top;
     state.theme = settings_store.get().theme_id.clone();
+    state.play_mode = settings_store.get().play_mode;
+    let init_play_mode = state.play_mode;
 
     let engine = match engine_job.map_err(|_| EngineError::InitFailed).and_then(|j| j.join().unwrap_or(Err(EngineError::InitFailed))) {
         Ok(eng) => {
@@ -3416,6 +4046,8 @@ pub fn run(
     };
     let update = UpdateService::new(hwnd, WM_APP_UPDATE_EVENT, data_root.clone());
     let update_view = update.initial_view();
+    let music_svc = MusicService::new(hwnd, WM_APP_MUSIC_EVENT);
+    let smtc = SmtcService::new(hwnd, WM_APP_SMTC_EVENT, hidden);
 
     let app_cell = Box::new(RefCell::new(App {
         hwnd,
@@ -3434,6 +4066,7 @@ pub fn run(
         volume_store,
         periodic_saver: PeriodicSaver::default(),
         playlist: FolderPlaylist::default(),
+        play_order: MusicPlayOrder::new(init_play_mode),
         playlist_orders,
         playlist_titles_cache: Vec::new(),
         data_root,
@@ -3466,7 +4099,7 @@ pub fn run(
         last_paint: PaintResult::default(),
         dirty: true,
         wake_timer_target: None,
-        sleep_inhibited: false,
+        sleep_inhibit: SleepInhibit::Off,
         quit_requested: false,
         scan_queue: Arc::new(Mutex::new(VecDeque::new())),
         pending_subs: Vec::new(),
@@ -3474,6 +4107,16 @@ pub fn run(
         pending_audio: Vec::new(),
         downloaded: Default::default(),
         sub_text: Default::default(),
+        music: MusicView::default(),
+        music_svc,
+        smtc,
+        music_folder_serial: 0,
+        music_folder_key: None,
+        music_tags_cache: HashMap::new(),
+        music_tags_dispatched: HashSet::new(),
+        lrc: None,
+        music_last_dir_prev: false,
+        music_error_before_scan: false,
         modal_depth: 0,
         in_sizemove: false,
         pending_resize: None,
@@ -3633,10 +4276,26 @@ fn drain_pending_commands(app_ptr: *const RefCell<App>) {
                     )
                 };
                 if !hidden {
-                    if let Some(chosen) =
-                        show_file_open_dialog(hwnd, initial_dir.as_deref(), ("Video Files", VIDEO_EXTENSIONS))
-                    {
-                        unsafe { (*app_ptr).borrow_mut() }.open_file(chosen);
+                    let media_exts: Vec<&str> = VIDEO_EXTENSIONS
+                        .iter()
+                        .chain(AUDIO_EXTENSIONS.iter())
+                        .copied()
+                        .collect();
+                    if let Some(chosen) = show_file_open_dialog(
+                        hwnd,
+                        initial_dir.as_deref(),
+                        &[
+                            ("Media Files", &media_exts),
+                            ("Video Files", VIDEO_EXTENSIONS),
+                            ("Music Files", AUDIO_EXTENSIONS),
+                        ],
+                    ) {
+                        let mut app = unsafe { (*app_ptr).borrow_mut() };
+                        if is_subtitle_path(&chosen) {
+                            app.open_file(chosen);
+                        } else {
+                            app.open_file_internal(chosen, None, false, false, OpenNav::ManualPick);
+                        }
                     }
                 }
             }
@@ -3671,7 +4330,7 @@ fn drain_pending_commands(app_ptr: *const RefCell<App>) {
                     (app.hwnd, app.hidden, dir)
                 };
                 if !hidden {
-                    if let Some(chosen) = show_file_open_dialog(hwnd, initial_dir.as_deref(), ("Subtitle Files", SUBTITLE_EXTENSIONS))
+                    if let Some(chosen) = show_file_open_dialog(hwnd, initial_dir.as_deref(), &[("Subtitle Files", SUBTITLE_EXTENSIONS)])
                     {
                         let _ = unsafe { (*app_ptr).borrow_mut() }.add_sub_file_in(slot, chosen);
                     }
@@ -3684,7 +4343,7 @@ fn drain_pending_commands(app_ptr: *const RefCell<App>) {
                     (app.hwnd, app.hidden, dir)
                 };
                 if !hidden {
-                    if let Some(chosen) = show_file_open_dialog(hwnd, dir.as_deref(), ("Sound Files", AUDIO_EXTENSIONS)) {
+                    if let Some(chosen) = show_file_open_dialog(hwnd, dir.as_deref(), &[("Sound Files", AUDIO_EXTENSIONS)]) {
                         let _ = unsafe { (*app_ptr).borrow_mut() }.add_audio_file(chosen);
                     }
                 }
@@ -4295,6 +4954,15 @@ unsafe extern "system" fn main_wnd_proc(
                 _ => None,
             };
             if let Some(cmd) = mapped {
+                let smtc_active = (*ptr)
+                    .try_borrow()
+                    .map(|a| a.smtc.is_active())
+                    .unwrap_or(false);
+                if smtc_active {
+                    // SMTC owns media keys while active; let DefWindowProc forward to Shell/SMTC
+                    // so one key press never acts twice.
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
                 if let Ok(mut app) = (*ptr).try_borrow_mut() {
                     app.pending_commands.push_back(cmd);
                     let _ = PostMessageW(Some(hwnd), WM_APP_RUN_COMMANDS, WPARAM(0), LPARAM(0));
@@ -4498,6 +5166,24 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
 
+        WM_APP_MUSIC_EVENT => {
+            if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                app.handle_music_events();
+            } else {
+                let _ = PostMessageW(Some(hwnd), WM_APP_MUSIC_EVENT, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_SMTC_EVENT => {
+            if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                app.handle_smtc_events();
+            } else {
+                let _ = PostMessageW(Some(hwnd), WM_APP_SMTC_EVENT, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+
         WM_APP_RUN_COMMANDS => LRESULT(0),
 
         WM_QUERYENDSESSION => LRESULT(1),
@@ -4525,12 +5211,14 @@ unsafe extern "system" fn main_wnd_proc(
                 app.save_window_bounds();
                 app.maybe_launch_ready_update_on_close();
                 app.update.shutdown();
+                app.music_svc.shutdown();
+                app.smtc.shutdown();
                 if let Some(ref pipe) = app.pipe {
                     pipe.stop();
                 }
-                if app.sleep_inhibited {
+                if app.sleep_inhibit != SleepInhibit::Off {
                     SetThreadExecutionState(ES_CONTINUOUS);
-                    app.sleep_inhibited = false;
+                    app.sleep_inhibit = SleepInhibit::Off;
                 }
             }
             let _ = DestroyWindow(hwnd);
@@ -4878,28 +5566,29 @@ fn shell_execute_open(file: &str, params: Option<&str>) {
 fn show_file_open_dialog(
     hwnd: HWND,
     initial_folder: Option<&str>,
-    kind: (&str, &[&str]),
+    kinds: &[(&str, &[&str])],
 ) -> Option<PathBuf> {
     let dialog: IFileOpenDialog =
         unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()? };
 
-    let (filter_name, extensions) = kind;
-    let filter_spec = extensions.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";");
+    let mut owned: Vec<(Vec<u16>, Vec<u16>)> = Vec::with_capacity(kinds.len() + 1);
+    for &(filter_name, extensions) in kinds {
+        let filter_spec = extensions
+            .iter()
+            .map(|e| format!("*.{e}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        owned.push((to_wide_null(filter_name), to_wide_null(&filter_spec)));
+    }
+    owned.push((to_wide_null("All Files"), to_wide_null("*.*")));
 
-    let name1 = to_wide_null(filter_name);
-    let spec1 = to_wide_null(&filter_spec);
-    let name2 = to_wide_null("All Files");
-    let spec2 = to_wide_null("*.*");
-    let specs = [
-        COMDLG_FILTERSPEC {
-            pszName: PCWSTR(name1.as_ptr()),
-            pszSpec: PCWSTR(spec1.as_ptr()),
-        },
-        COMDLG_FILTERSPEC {
-            pszName: PCWSTR(name2.as_ptr()),
-            pszSpec: PCWSTR(spec2.as_ptr()),
-        },
-    ];
+    let specs: Vec<COMDLG_FILTERSPEC> = owned
+        .iter()
+        .map(|(n, s)| COMDLG_FILTERSPEC {
+            pszName: PCWSTR(n.as_ptr()),
+            pszSpec: PCWSTR(s.as_ptr()),
+        })
+        .collect();
 
     unsafe {
         let _ = dialog.SetFileTypes(&specs);
@@ -4926,17 +5615,37 @@ fn show_file_open_dialog(
     }
 }
 
-fn first_video_in_dir(dir: &Path, saved_order: Option<&[String]>) -> Option<PathBuf> {
-    let mut videos: Vec<PathBuf> = fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .filter(|e| e.file_type().map(|ft| ft.is_file()).unwrap_or(false))
-        .map(|e| e.path())
-        .filter(|p| is_video_path(p))
-        .collect();
+fn first_media_in_dir(
+    dir: &Path,
+    saved_video_order: Option<&[String]>,
+    saved_music_order: Option<&[String]>,
+) -> Option<PathBuf> {
+    let mut videos = Vec::new();
+    let mut audios = Vec::new();
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let path = entry.path();
+        if is_video_path(&path) {
+            videos.push(path);
+        } else if is_audio_path(&path) {
+            audios.push(path);
+        }
+    }
+    if !videos.is_empty() {
+        pick_first_ordered(videos, saved_video_order)
+    } else if !audios.is_empty() {
+        pick_first_ordered(audios, saved_music_order)
+    } else {
+        None
+    }
+}
+
+fn pick_first_ordered(mut files: Vec<PathBuf>, saved_order: Option<&[String]>) -> Option<PathBuf> {
     if let Some(names) = saved_order {
         for wanted in names {
-            if let Some(found) = videos.iter().find(|p| {
+            if let Some(found) = files.iter().find(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
                     .map(|n| n.eq_ignore_ascii_case(wanted))
@@ -4946,12 +5655,12 @@ fn first_video_in_dir(dir: &Path, saved_order: Option<&[String]>) -> Option<Path
             }
         }
     }
-    videos.sort_by(|a, b| {
+    files.sort_by(|a, b| {
         let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
         natural_cmp_ci(an, bn)
     });
-    videos.into_iter().next()
+    files.into_iter().next()
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {

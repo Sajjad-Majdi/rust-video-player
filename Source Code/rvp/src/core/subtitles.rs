@@ -69,7 +69,7 @@ const CP1256_HIGH: [char; 128] = [
 
 /// Windows-1252 Unicode mapping for bytes `0x80..=0x9F` (`0xA0..=0xFF` map 1:1 to U+00A0..U+00FF).
 #[rustfmt::skip]
-const CP1252_80_9F: [char; 32] = [
+pub(crate) const CP1252_80_9F: [char; 32] = [
     '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
     '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{FFFD}', '\u{017D}', '\u{FFFD}',
     '\u{FFFD}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
@@ -144,6 +144,15 @@ pub fn detect_encoding(bytes: &[u8]) -> DetectedEncoding {
         return DetectedEncoding::Utf8;
     }
 
+    if looks_like_cp1256(bytes) {
+        return DetectedEncoding::Windows1256;
+    }
+
+    DetectedEncoding::Windows1252
+}
+
+/// Heuristic: true when raw 8-bit bytes look like Windows-1256 (Persian/Arabic) rather than Western Latin.
+pub(crate) fn looks_like_cp1256(bytes: &[u8]) -> bool {
     let mut high_bytes = 0usize;
     let mut arabic_letters = 0usize;
     let mut exclusive_cp1256 = 0usize;
@@ -182,16 +191,11 @@ pub fn detect_encoding(bytes: &[u8]) -> DetectedEncoding {
     }
 
     if exclusive_cp1256 > 0 && arabic_letters >= 2 {
-        return DetectedEncoding::Windows1256;
+        return true;
     }
-    if arabic_adj_pairs >= 1
+    arabic_adj_pairs >= 1
         && arabic_letters * 2 >= high_bytes
         && arabic_adj_pairs > ascii_adj_high
-    {
-        return DetectedEncoding::Windows1256;
-    }
-
-    DetectedEncoding::Windows1252
 }
 
 /// Decode subtitle bytes into a UTF-8 `String` and report the detected encoding.
@@ -227,7 +231,7 @@ fn decode_utf16_bytes(bytes: &[u8], little_endian: bool) -> String {
         .collect()
 }
 
-fn decode_cp1256(bytes: &[u8]) -> String {
+pub(crate) fn decode_cp1256(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         if b < 0x80 {
@@ -239,7 +243,7 @@ fn decode_cp1256(bytes: &[u8]) -> String {
     out
 }
 
-fn decode_cp1252(bytes: &[u8]) -> String {
+pub(crate) fn decode_cp1252(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() + bytes.len() / 8);
     for &b in bytes {
         if b < 0x80 {

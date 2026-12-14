@@ -77,6 +77,7 @@ pub enum KeyCode {
     N,
     O,
     P,
+    R,
     T,
     V,
     W,
@@ -143,6 +144,7 @@ impl KeyCode {
             KeyCode::N => "N",
             KeyCode::O => "O",
             KeyCode::P => "P",
+            KeyCode::R => "R",
             KeyCode::T => "T",
             KeyCode::V => "V",
             KeyCode::W => "W",
@@ -200,6 +202,7 @@ impl KeyCode {
             "n" => Some(KeyCode::N),
             "o" => Some(KeyCode::O),
             "p" => Some(KeyCode::P),
+            "r" => Some(KeyCode::R),
             "t" => Some(KeyCode::T),
             "v" => Some(KeyCode::V),
             "w" => Some(KeyCode::W),
@@ -267,6 +270,7 @@ fn key_from_scan(sc: u16) -> Option<KeyCode> {
         0x02..=0x0A => DIGITS[(sc - 0x01) as usize],
         0x0B => KeyCode::Digit0,
         0x11 => KeyCode::W,
+        0x13 => KeyCode::R,
         0x14 => KeyCode::T,
         0x18 => KeyCode::O,
         0x19 => KeyCode::P,
@@ -303,6 +307,7 @@ fn key_from_us_vk(vk: u16) -> Option<KeyCode> {
         0x4E => KeyCode::N,
         0x4F => KeyCode::O,
         0x50 => KeyCode::P,
+        0x52 => KeyCode::R,
         0x54 => KeyCode::T,
         0x56 => KeyCode::V,
         0x57 => KeyCode::W,
@@ -377,6 +382,8 @@ pub enum UiAction {
     OpenSettings,
     /// Open the Settings sheet on its Shortcuts tab (?, F1).
     ShowShortcuts,
+    /// Repeat all, repeat one, shuffle (music only).
+    NextPlayMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,6 +438,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             row("Previous / next frame (paused)", &[",", "."], &[",", "."]),
             row("Slower / faster", &["[", "]"], &["[", "]"]),
             row("Normal speed", &["Backspace"], &["backspace"]),
+            row("Repeat all / one / shuffle (music)", &["R"], &["r"]),
         ],
     },
     ShortcutGroup {
@@ -448,7 +456,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
         rows: &[
             row("Previous / next file", &["P", "N"], &["p", "n"]),
             row("Open file", &["Ctrl+O"], &["ctrl+o"]),
-            row("Close video", &["Ctrl+W"], &["ctrl+w"]),
+            row("Close file", &["Ctrl+W"], &["ctrl+w"]),
             row("Full screen", &["Enter", "F11"], &["enter", "f11"]),
             row("Close popup, then leave full screen", &["Esc"], &["esc"]),
             row("Always on top", &["T"], &["t"]),
@@ -639,7 +647,7 @@ impl Keymap {
             b(KeyCode::X, Mod::SHIFT, Cond::Always, "Subtitle delay +1 s", Command::AdjustSubDelay { delta: 1.0 }),
             b(KeyCode::T, Mod::NONE, Cond::Always, "Always on top", Command::ToggleAlwaysOnTop),
             b(KeyCode::O, Mod::CTRL, Cond::Always, "Open file", Command::OpenDialog),
-            b(KeyCode::W, Mod::CTRL, Cond::Always, "Close video", Command::CloseVideo),
+            b(KeyCode::W, Mod::CTRL, Cond::Always, "Close file", Command::CloseVideo),
             b(
                 KeyCode::Comma,
                 Mod::NONE,
@@ -683,6 +691,12 @@ impl Keymap {
             modifiers: Mod::NONE,
             description: "Shortcut list",
             action: UiAction::ShowShortcuts,
+        });
+        ui_bindings.push(UiBinding {
+            key: KeyCode::R,
+            modifiers: Mod::NONE,
+            description: "Repeat all, repeat one, shuffle",
+            action: UiAction::NextPlayMode,
         });
 
         Self {

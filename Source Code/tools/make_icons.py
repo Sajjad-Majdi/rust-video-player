@@ -1,6 +1,7 @@
 """Icons of RPlayer, same family as Rust File Explorer / Rust Task Manager:
 - app.ico: light gray rounded tile with a centred dark play triangle (app + video files)
 - sub.ico: same shape with a subtle slate-blue tint (subtitle files)
+- music.ico: same light gray rounded tile with a centred dark music note (music files)
 Usage: python tools/make_icons.py [preview.png]"""
 import io
 import math
@@ -8,7 +9,7 @@ import os
 import struct
 import sys
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
@@ -48,7 +49,26 @@ def rounded_triangle_mask(ss, pts, r):
     return m
 
 
-def render_icon(px, pal):
+def music_note_mask(ss, small):
+    """Two beamed notes; all corners soft like the ones of the play triangle."""
+    m = Image.new("L", (ss, ss), 0)
+    d = ImageDraw.Draw(m)
+    w, h, rx, ry = [k * ss for k in ((0.074, 0.12, 0.106, 0.084) if small else (0.066, 0.108, 0.1, 0.078))]
+    heads = ((0.345 * ss, 0.69 * ss), (0.64 * ss, 0.635 * ss))
+    (x1, y1), (x2, y2) = [(cx + rx - w, cy) for cx, cy in heads]
+    t1, t2 = 0.3 * ss, 0.245 * ss
+    d.polygon([(x1, t1), (x2 + w, t2), (x2 + w, t2 + h), (x1, t1 + h)], fill=255)
+    d.rectangle([x1, t1 + h / 4, x1 + w, y1], fill=255)
+    d.rectangle([x2, t2 + h / 4, x2 + w, y2], fill=255)
+    ca, sa = math.cos(math.radians(-18)), math.sin(math.radians(-18))
+    for cx, cy in heads:
+        ring = [(rx * math.cos(a), ry * math.sin(a)) for a in (math.tau * k / 72 for k in range(72))]
+        d.polygon([(cx + x * ca - y * sa, cy + x * sa + y * ca) for x, y in ring], fill=255)
+    soft = m.filter(ImageFilter.GaussianBlur(0.016 * ss))
+    return soft.point(lambda v: 255 if v > 127 else 0)
+
+
+def render_icon(px, pal, glyph="play"):
     """Render directly at an exact integer supersampling factor and box-filter down.
 
     Full-bleed RGB + separate alpha box-averaging eliminates Lanczos overshoot halos
@@ -72,19 +92,22 @@ def render_icon(px, pal):
     ImageDraw.Draw(tile).rounded_rectangle([margin, margin, ss - margin - 1, ss - margin - 1], radius=rad, fill=255)
 
     small = px <= 24
-    tw = (0.46 if small else 0.43) * ss
-    th = (0.50 if small else 0.47) * ss
-    tr = (0.042 if small else 0.044) * ss
-    x_left = (ss - tw) * 0.5 + tw * 0.055
-    if px <= 32:
-        x_left = round(x_left / scale) * scale
-    y_top = (ss - th) * 0.5
-    tri = rounded_triangle_mask(
-        ss,
-        [(x_left, y_top), (x_left, y_top + th), (x_left + tw, y_top + th * 0.5)],
-        tr,
-    )
-    rgb.paste(Image.new("RGB", (ss, ss), ink), (0, 0), tri)
+    if glyph == "music":
+        mask = music_note_mask(ss, small)
+    else:
+        tw = (0.46 if small else 0.43) * ss
+        th = (0.50 if small else 0.47) * ss
+        tr = (0.042 if small else 0.044) * ss
+        x_left = (ss - tw) * 0.5 + tw * 0.055
+        if px <= 32:
+            x_left = round(x_left / scale) * scale
+        y_top = (ss - th) * 0.5
+        mask = rounded_triangle_mask(
+            ss,
+            [(x_left, y_top), (x_left, y_top + th), (x_left + tw, y_top + th * 0.5)],
+            tr,
+        )
+    rgb.paste(Image.new("RGB", (ss, ss), ink), (0, 0), mask)
 
     out_rgb = rgb.resize((px, px), Image.BOX)
     out_a = tile.resize((px, px), Image.BOX)
@@ -125,10 +148,10 @@ def encode_png(im):
     return buf.getvalue()
 
 
-def save_ico(path, pal):
+def save_ico(path, pal, glyph="play"):
     payloads = []
     for sz in SIZES:
-        im = render_icon(sz, pal)
+        im = render_icon(sz, pal, glyph)
         data = encode_dib_32(im) if sz <= 64 else encode_png(im)
         payloads.append((sz, data))
 
@@ -149,14 +172,15 @@ def save_ico(path, pal):
 
 if __name__ == "__main__":
     assets = os.path.join(HERE, "..", "rvp", "assets")
-    save_ico(os.path.join(assets, "app.ico"), APP_PAL)
-    save_ico(os.path.join(assets, "sub.ico"), SUB_PAL)
+    save_ico(os.path.join(assets, "app.ico"), APP_PAL, "play")
+    save_ico(os.path.join(assets, "sub.ico"), SUB_PAL, "play")
+    save_ico(os.path.join(assets, "music.ico"), APP_PAL, "music")
     if len(sys.argv) > 1:
-        sheet = Image.new("RGBA", (340, 140), (16, 28, 42, 255))
-        for row, pal in enumerate((APP_PAL, SUB_PAL)):
+        sheet = Image.new("RGBA", (340, 204), (16, 28, 42, 255))
+        for row, (pal, glyph) in enumerate(((APP_PAL, "play"), (SUB_PAL, "play"), (APP_PAL, "music"))):
             x = 16
             for sz in (48, 32, 24, 20, 16):
-                im = render_icon(sz, pal)
+                im = render_icon(sz, pal, glyph)
                 sheet.alpha_composite(im, (x, 12 + row * 64 + (48 - sz) // 2))
                 x += sz + 18
         sheet.save(sys.argv[1])

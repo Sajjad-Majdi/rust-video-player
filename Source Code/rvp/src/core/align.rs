@@ -440,12 +440,12 @@ fn center(v: &[f32]) -> Vec<f32> {
 }
 
 /// Radix-2 FFT, in place.
-struct Fft {
+pub struct Fft {
     tw: Vec<(f32, f32)>,
 }
 
 impl Fft {
-    fn new(n: usize) -> Self {
+    pub fn new(n: usize) -> Self {
         let tw = (0..n / 2)
             .map(|i| {
                 let a = -2.0 * std::f64::consts::PI * i as f64 / n as f64;
@@ -455,7 +455,7 @@ impl Fft {
         Self { tw }
     }
 
-    fn run(&self, x: &mut [(f32, f32)]) {
+    pub fn run(&self, x: &mut [(f32, f32)]) {
         let n = x.len();
         let bits = n.trailing_zeros();
         for i in 0..n {

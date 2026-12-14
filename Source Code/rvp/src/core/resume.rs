@@ -13,6 +13,8 @@ pub const RESUME_MIN_SECONDS: f64 = 15.0;
 pub const RESUME_MAX_RATIO: f64 = 0.95;
 pub const RESUME_MAX_ENTRIES: usize = 500;
 pub const RESUME_SAVE_INTERVAL_SECS: f64 = 10.0;
+/// Audio shorter than 15 minutes always starts at 0 and never enters "Continue watching".
+pub const MUSIC_RESUME_MIN_DURATION: f64 = 15.0 * 60.0;
 
 /// True when a playback position is eligible to be stored and resumed.
 pub fn should_resume(position: f64, duration: f64) -> bool {
@@ -20,6 +22,14 @@ pub fn should_resume(position: f64, duration: f64) -> bool {
         return false;
     }
     position >= RESUME_MIN_SECONDS && (position / duration) <= RESUME_MAX_RATIO
+}
+
+/// True when `position`/`duration` is eligible for resume given whether the file is music.
+pub fn should_resume_media(position: f64, duration: f64, is_music: bool) -> bool {
+    if is_music && (!duration.is_finite() || duration < MUSIC_RESUME_MIN_DURATION) {
+        return false;
+    }
+    should_resume(position, duration)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,11 +112,16 @@ impl ResumeStore {
 
     /// Look up a saved resume position matching both normalized path and file size.
     pub fn lookup(&self, path: &Path, file_size: u64) -> Option<f64> {
+        self.lookup_for_media(path, file_size, false)
+    }
+
+    /// Look up a saved resume position, enforcing the 15-minute minimum duration for music.
+    pub fn lookup_for_media(&self, path: &Path, file_size: u64, is_music: bool) -> Option<f64> {
         let key = normalize_path_key(path);
         self.entries
             .iter()
             .find(|e| e.path_key == key && e.file_size == file_size)
-            .filter(|e| should_resume(e.position, e.duration))
+            .filter(|e| should_resume_media(e.position, e.duration, is_music))
             .map(|e| e.position)
     }
 

@@ -20,7 +20,7 @@ const REPLY_LOAD_MASK: u64 = 0x4C4F_0000_0000_0000;
 const REPLY_GEN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 use crate::core::command::{clamp_speed, clamp_video_scale, clamp_volume, SeekMode, SubSlot};
-use crate::core::paths::normalize_path_key;
+use crate::core::paths::{is_audio_path, normalize_path_key};
 use crate::core::settings::Settings;
 use crate::core::state::{AudioTrack, SubtitleTrack, VideoSize};
 use crate::engine::ffi::*;
@@ -160,6 +160,10 @@ pub struct MpvEngine {
     ambient_shader_path: Option<PathBuf>,
     /// The video output was opened before the first file; let it go again with the last one.
     vo_preopened: bool,
+    /// True while playing an audio file (`vid=no`; embedded cover art is never shown as video).
+    music_mode: bool,
+    /// True when `loop-file=inf` is active for gapless single-track repeat.
+    loop_file: bool,
     seek_in_flight: bool,
     pending_seek: Option<PendingSeek>,
     seek_gen: u64,
@@ -249,6 +253,8 @@ impl MpvEngine {
             ambient_active,
             ambient_shader_path,
             vo_preopened: preopen_vo,
+            music_mode: false,
+            loop_file: false,
             seek_in_flight: false,
             pending_seek: None,
             seek_gen: 0,
@@ -301,6 +307,7 @@ impl MpvEngine {
             ("load-positioning", "no"),
             ("load-commands", "no"),
             ("audio-file-auto", "no"),
+            ("audio-display", "no"),
             ("cover-art-auto", "no"),
             ("autoload-files", "no"),
             ("ytdl", "no"),
@@ -335,6 +342,14 @@ impl MpvEngine {
 
         for &(k, v) in init_options {
             let _ = engine.set_option_str(k, v);
+        }
+
+        // Allow silent/automated test runs to override the audio output driver (e.g. `RVP_AO=null`).
+        if let Ok(ao) = env::var("RVP_AO") {
+            let ao = ao.trim();
+            if !ao.is_empty() {
+                let _ = engine.set_option_str("ao", ao);
+            }
         }
 
         // Persist compiled D3D11 shaders in <data_dir>/shader_cache so subsequent opens skip
@@ -425,6 +440,12 @@ impl MpvEngine {
         self.load_gen = self.load_gen.wrapping_add(1);
         self.load_barrier = LoadBarrier::WaitingReply(self.load_gen & REPLY_GEN_MASK);
 
+        let is_music = is_audio_path(path);
+        if is_music != self.music_mode {
+            self.music_mode = is_music;
+            let _ = self.set_property_str_async("vid", if is_music { "no" } else { "auto" });
+        }
+
         let remote = is_network_path(path);
         if remote != self.last_remote_cache {
             self.last_remote_cache = remote;
@@ -468,6 +489,11 @@ impl MpvEngine {
         self.pending_seek = None;
         self.seek_gen = self.seek_gen.wrapping_add(1);
         self.load_barrier = LoadBarrier::Stopped;
+        self.set_loop_file(false);
+        if self.music_mode {
+            self.music_mode = false;
+            let _ = self.set_property_str_async("vid", "auto");
+        }
         let _ = self.set_property_str_async("start", "none");
         let _ = self.set_property_str_async("secondary-sid", "no");
         let _ = self.set_property_double_async("sub-delay", 0.0);
@@ -477,6 +503,15 @@ impl MpvEngine {
 
     pub fn set_paused(&mut self, paused: bool) {
         let _ = self.set_property_flag_async("pause", paused);
+    }
+
+    /// Enable or disable gapless single-file looping (`loop-file=inf` vs `no`).
+    pub fn set_loop_file(&mut self, loop_one: bool) {
+        if self.loop_file == loop_one {
+            return;
+        }
+        self.loop_file = loop_one;
+        let _ = self.set_property_str_async("loop-file", if loop_one { "inf" } else { "no" });
     }
 
     pub fn seek_abs(&mut self, seconds: f64, mode: SeekMode) {
@@ -1026,21 +1061,21 @@ impl MpvEngine {
                 .then(|| read_prop_string(prop).map(EngineEvent::MediaTitle))
                 .flatten(),
             PROP_VIDEO_WIDTH => {
-                if !file_ready {
+                if !file_ready || self.music_mode {
                     return None;
                 }
                 self.video_w = read_prop_i64(prop).and_then(|v| u32::try_from(v).ok());
                 Some(EngineEvent::VideoSize(self.combined_video_size()))
             }
             PROP_VIDEO_HEIGHT => {
-                if !file_ready {
+                if !file_ready || self.music_mode {
                     return None;
                 }
                 self.video_h = read_prop_i64(prop).and_then(|v| u32::try_from(v).ok());
                 Some(EngineEvent::VideoSize(self.combined_video_size()))
             }
             PROP_VIDEO_ROTATE => {
-                if !file_ready {
+                if !file_ready || self.music_mode {
                     return None;
                 }
                 self.video_rotate = read_prop_i64(prop).unwrap_or(0);
@@ -1095,6 +1130,9 @@ impl MpvEngine {
     }
 
     fn combined_video_size(&self) -> Option<VideoSize> {
+        if self.music_mode {
+            return None;
+        }
         match (self.video_w, self.video_h) {
             (Some(w), Some(h)) if w > 0 && h > 0 => {
                 // mpv rotates at output; a 90/270 flag means the picture shows portrait.

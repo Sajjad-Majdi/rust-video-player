@@ -8,17 +8,17 @@ use super::theme::{C, WHITE};
 use super::*;
 use crate::ui_api::{SearchState, SyncState};
 
-const TRACK_H: f32 = 40.0;
-/// Fixed part of the playlist panel above the rows.
+/// Row of the playlist: a video has its name, a song a second line with the artist.
+pub const TRACK_H: f32 = 40.0;
+const SONG_H: f32 = 50.0;
+/// Fixed part of the playlist panel above the rows, and how much of it is the "Auto play next" row (not for music).
 pub const LIST_HEAD: f32 = 152.0;
+const AUTO_H: f32 = 44.0;
 const PAD: f32 = 6.0;
 /// How long the suggestion card stays.
 pub const SUGGEST_S: f64 = 12.0;
 
 pub const HIT_H: f32 = 46.0;
-pub const FIT_H: f32 = 74.0;
-pub const FIT_HEAD_H: f32 = 28.0;
-pub const FIT_SLIDER_H: f32 = 34.0;
 /// Keys of the three states of a download button.
 const G_HIT_ANIM: u8 = 200;
 /// Results of a language that are seen without scrolling.
@@ -112,21 +112,6 @@ pub fn glyph_list(p: &mut P, cx: f32, cy: f32, col: C) {
     p.fill_poly(&[(cx + 2.2, cy + 2.2), (cx + 2.2, cy + 8.6), (cx + 8.0, cy + 5.4)], col);
 }
 
-/// Evening sky, sun and two hills, filling the given box.
-fn film_scene(p: &mut P, cx: f32, cy: f32, w: f32, h: f32) {
-    // Drawn 100 x 41.8 and then pulled to the box, so the sun is round only when the film keeps its shape.
-    let (bw, bh) = (100.0, 100.0 / 2.39);
-    p.push(super::gfx::Xf::scale_at(w / bw, h / bh, cx, cy));
-    let (x, y) = (cx - bw * 0.5, cy - bh * 0.5);
-    p.clip(x, y, bw, bh);
-    p.vgrad(x, y, bw, bh, C::hex(0x4A6FD0), C::hex(0xF2A46B));
-    p.fill_circle(cx, cy - 3.0, 8.5, C::hex(0xFFE7B0));
-    p.fill_circle(x + 20.0, y + bh + 22.0, 36.0, C::hex(0x2E3A63));
-    p.fill_circle(x + 84.0, y + bh + 30.0, 42.0, C::hex(0x232C4D));
-    p.unclip();
-    p.pop();
-}
-
 fn spinner(p: &mut P, c: &Clock, cx: f32, cy: f32, r: f32) {
     c.keep();
     let a0 = ((c.now % 0.9) / 0.9 * 360.0) as f32;
@@ -183,12 +168,23 @@ impl S {
         pop.height_tw.snap(p.h.max(1.0));
         let (px, py, pw, ph) = sheet_rect(p.w, p.h);
         pop.rect = R::new(px, py, pw, ph);
-        let view = R::new(px, py + LIST_HEAD, pw, ph - LIST_HEAD - PAD);
-        let max_scroll = (n as f32 * TRACK_H - view.h).max(0.0);
+        // From a video to a song (and back) the rows grow and the switch folds away.
+        let video = tw(&mut self.item_w, Id::ListAuto, 0.0);
+        let to = if st.music { 0.0 } else { 1.0 };
         if first {
-            // Start with the current video in the middle.
+            video.snap(to);
+        }
+        video.out(to, now, 0.25);
+        let video = video.get(c);
+        self.pl_row = SONG_H + (TRACK_H - SONG_H) * video;
+        let row_h = self.pl_row;
+        let head_h = LIST_HEAD - AUTO_H * (1.0 - video);
+        let view = R::new(px, py + head_h, pw, ph - head_h - PAD);
+        let max_scroll = (n as f32 * row_h - view.h).max(0.0);
+        if first {
+            // Start with the current one in the middle.
             let cur = st.playlist_index.unwrap_or(0) as f32;
-            pop.scroll = (cur * TRACK_H - view.h * 0.5 + TRACK_H * 0.5).clamp(0.0, max_scroll);
+            pop.scroll = (cur * row_h - view.h * 0.5 + row_h * 0.5).clamp(0.0, max_scroll);
             pop.scroll_tw.snap(pop.scroll);
             self.pl_y.clear();
         }
@@ -197,13 +193,13 @@ impl S {
             pop.scroll_tw.snap(max_scroll);
         }
         let held = self.pl_drag.as_ref().map(|d| d.active && d.dropped.is_none()).unwrap_or(false);
-        // Another video started: bring its row into view.
+        // Another one started: bring its row into view.
         if self.dr_cur != st.playlist_index {
             self.dr_cur = st.playlist_index;
             if let (false, false, Some(i)) = (first, held, self.dr_cur) {
-                let y = i as f32 * TRACK_H;
-                if y < pop.scroll || y + TRACK_H > pop.scroll + view.h {
-                    pop.scroll = (y - view.h * 0.5 + TRACK_H * 0.5).clamp(0.0, max_scroll);
+                let y = i as f32 * row_h;
+                if y < pop.scroll || y + row_h > pop.scroll + view.h {
+                    pop.scroll = (y - view.h * 0.5 + row_h * 0.5).clamp(0.0, max_scroll);
                     pop.scroll_tw.out(pop.scroll, now, 0.3);
                 }
             }
@@ -252,10 +248,10 @@ impl S {
         }
         let mut rows: Vec<(Id, R)> = Vec::with_capacity(n + 4);
 
-        // Header: count, order button, auto play switch.
+        // Header: count, order button, for videos the auto play switch.
         let head = match st.playlist_index {
             Some(i) if n > 1 => format!("{} of {}", i + 1, n),
-            _ => format!("{} video{}", n, if n == 1 { "" } else { "s" }),
+            _ => format!("{} {}{}", n, if st.music { "song" } else { "video" }, if n == 1 { "" } else { "s" }),
         };
         p.text_v("Playlist", px + 18.0, py + 30.0, 15.0, W_SEMI, pal.t1, pw - 80.0);
         let xr = R::new(px + pw - 16.0 - 32.0, py + 14.0, 32.0, 32.0);
@@ -266,7 +262,9 @@ impl S {
             let label = "Sort by name";
             let w = p.measure(label, 12.5, W_SEMI) + 20.0;
             sort_w = w + 8.0;
-            let r = R::new(px + pw - 12.0 - w, py + 105.0, w, 30.0);
+            // Beside the switch, without it up beside the title.
+            let (x0, y0) = (xr.x - 8.0 - w, py + 15.0);
+            let r = R::new(x0 + (px + pw - 12.0 - w - x0) * video, y0 + (py + 105.0 - y0) * video, w, 30.0);
             let (hv, pr) = self.hp(Id::ListSort, c);
             p.push_scale(1.0 - 0.05 * pr, r.cx(), r.cy());
             p.fill_rr(r.x, r.y, r.w, r.h, 9.0, pal.t1.with_a(0.05 + 0.06 * hv));
@@ -292,10 +290,16 @@ impl S {
         p.icon(ic::CHEV_RIGHT, fr.r() - 13.0 + 2.0 * hv, fr.cy(), 10.0, pal.t2.mix(pal.accent, hv));
         p.pop();
         rows.push((Id::ListFolder, fr));
-        let ar = R::new(px + 12.0, py + 100.0, pw - 24.0 - sort_w, 40.0);
-        self.switch_row(p, c, Id::ListAuto, ar, "Auto play next", data.settings.auto_next, false);
-        rows.push((Id::ListAuto, ar));
-        p.fill_rect(px + 12.0, py + LIST_HEAD - 3.0, pw - 24.0, 1.0, pal.hair);
+        if video > 0.01 {
+            let ar = R::new(px + 12.0, py + 100.0, pw - 24.0 - sort_w, 40.0);
+            p.push_alpha(video);
+            self.switch_row(p, c, Id::ListAuto, ar, "Auto play next", data.settings.auto_next, false);
+            p.pop_alpha();
+            if !st.music {
+                rows.push((Id::ListAuto, ar));
+            }
+        }
+        p.fill_rect(px + 12.0, py + head_h - 3.0, pw - 24.0, 1.0, pal.hair);
 
         // Rows; the held one is drawn last, lifted.
         p.clip(view.x, view.y, view.w, view.h);
@@ -303,8 +307,8 @@ impl S {
         let base = rows.len();
         for i in 0..n {
             let place = self.pl_drag.as_ref().map(|d| d.place(i)).unwrap_or(i);
-            let y = view.y + place as f32 * TRACK_H - scroll;
-            rows.push((Id::Row(G_LIST, i as u16), R::new(view.x + PAD, y, view.w - 2.0 * PAD, TRACK_H)));
+            let y = view.y + place as f32 * row_h - scroll;
+            rows.push((Id::Row(G_LIST, i as u16), R::new(view.x + PAD, y, view.w - 2.0 * PAD, row_h)));
         }
         // Places of rows that are gone (another folder) must not pile up while the drawer stays open.
         if self.pl_y.len() > 2 * n + 64 {
@@ -314,22 +318,27 @@ impl S {
         for i in order {
             let r = rows[base + i].1;
             let lifted = moved == Some(i);
-            if !lifted && (r.b() < view.y - TRACK_H || r.y > view.b() + TRACK_H) {
+            if !lifted && (r.b() < view.y - row_h || r.y > view.b() + row_h) {
                 continue;
             }
             let title = &data.playlist[i];
             let same = data.playlist[..i].iter().filter(|t| *t == title).count();
             let y = r.y - view.y + scroll;
-            let t = self.pl_y.entry((title.clone(), same)).or_insert_with(|| Tween::new(y));
+            // Tags that are known when the row is first seen are just there, later ones fade in.
+            let tags = data.music.tracks.get(i).filter(|t| st.music && !t.title.is_empty());
+            let known = if tags.is_some() { 1.0 } else { 0.0 };
+            let [t, seen] = self.pl_y.entry((title.clone(), same)).or_insert_with(|| [Tween::new(y), Tween::new(known)]);
+            seen.out(known, now, 0.35);
+            let seen = seen.get(c);
             if let Some(d) = self.pl_drag.as_ref().filter(|_| lifted && held) {
-                t.snap((self.my - d.grab - view.y + scroll).clamp(-6.0, (n as f32 - 1.0) * TRACK_H + 6.0));
+                t.snap((self.my - d.grab - view.y + scroll).clamp(-6.0, (n as f32 - 1.0) * row_h + 6.0));
             } else {
                 t.out(y, now, 0.2);
             }
             let yy = t.get(c) - scroll + view.y;
             let hl = if pop.hl == Some(base + i) { pop.hl_a.get(c) } else { 0.0 };
             let place = self.pl_drag.as_ref().map(|d| d.place(i)).unwrap_or(i);
-            self.draw_track(p, c, st, i, place, title, R::new(r.x, yy, r.w, r.h), lifted && held, hl);
+            self.draw_track(p, c, st, i, place, title, tags, seen, R::new(r.x, yy, r.w, r.h), lifted && held, hl);
         }
         if max_scroll > 0.5 {
             let g = pal.glass.with_a(1.0);
@@ -340,7 +349,7 @@ impl S {
                 p.vgrad(view.x, view.b() - 14.0, view.w, 14.0, g.with_a(0.0), g);
             }
             // Scroll mark.
-            let th = (view.h * view.h / (n as f32 * TRACK_H)).max(28.0);
+            let th = (view.h * view.h / (n as f32 * row_h)).max(28.0);
             let ty = view.y + scroll / max_scroll * (view.h - th);
             let t = tw(&mut self.sel, Id::DrawerBg, 0.0);
             t.out(if self.hover.is_drawer() || held { 1.0 } else { 0.0 }, now, 0.25);
@@ -362,7 +371,7 @@ impl S {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_track(&mut self, p: &mut P, c: &Clock, st: &PlayerState, i: usize, place: usize, title: &str, r: R, held: bool, hl: f32) {
+    fn draw_track(&mut self, p: &mut P, c: &Clock, st: &PlayerState, i: usize, place: usize, title: &str, tags: Option<&rust_video_player::TrackInfo>, seen: f32, r: R, held: bool, hl: f32) {
         let pal = p.pal;
         let id = Id::Row(G_LIST, i as u16);
         let cur = st.playlist_index == Some(i);
@@ -386,15 +395,16 @@ impl S {
                 p.fill_circle(r.x + 11.0 + dx, cy + dy, 1.25, gc);
             }
         }
-        // Number, or moving bars on the current video.
+        // Number, or moving bars on the current one: in music they are its real sound.
         let nx = r.x + 37.0;
         if cur {
             let play = self.play_tw.get(c);
-            if play > 0.5 {
-                c.keep();
+            if play > 0.5 && p.mot > 0.5 {
+                c.wake_at(c.now + 0.033);
             }
+            let song = self.mus.small_bars();
             for (k, f) in [7.0f64, 9.5, 8.1].iter().enumerate() {
-                let w = ((c.now * f + k as f64 * 1.7).sin() * 0.5 + 0.5) as f32;
+                let w = if st.music { song[k] } else { ((c.now * f + k as f64 * 1.7).sin() * 0.5 + 0.5) as f32 };
                 let h = 4.0 + 8.0 * w * play * p.mot;
                 p.fill_rr(nx - 6.0 + k as f32 * 4.6, cy + 6.0 - h, 3.0, h, 1.5, pal.accent);
             }
@@ -402,17 +412,44 @@ impl S {
             p.text_c(&format!("{}", place + 1), nx, cy, 12.0, W_REG, pal.t3, 34.0);
         }
         let col = if cur { pal.accent } else { pal.t1 };
-        p.text_v(title, r.x + 58.0, cy, 13.5, if cur { W_SEMI } else { W_REG }, col, r.w - 68.0);
+        let (x, w) = (r.x + 58.0, r.w - 68.0);
+        let wt = if cur { W_SEMI } else { W_REG };
+        match tags {
+            Some(t) => {
+                let len = t.duration.map(|d| fmt_time(d, d >= 3600.0)).unwrap_or_default();
+                let lw = if len.is_empty() { 0.0 } else { p.measure(&len, 12.0, W_REG) + 12.0 };
+                // The artist slides in below and the title makes room.
+                let two = if t.artist.is_empty() { 0.0 } else { seen };
+                let y = cy - 8.5 * two;
+                if t.title == title {
+                    p.text_v(title, x, y, 13.5, wt, col, w - lw);
+                } else {
+                    p.push_alpha(1.0 - seen);
+                    p.text_v(title, x, y, 13.5, wt, col, w);
+                    p.pop_alpha();
+                    p.push_alpha(seen);
+                    p.text_v(&t.title, x, y, 13.5, wt, col, w - lw);
+                    p.pop_alpha();
+                }
+                p.push_alpha(seen);
+                p.text_v(&t.artist, x, cy + 10.0 + 5.0 * (1.0 - seen), 12.0, W_REG, pal.t3, w - lw);
+                p.text_r(&len, r.r() - 10.0, cy, 12.0, W_REG, pal.t3, 70.0);
+                p.pop_alpha();
+            }
+            None => {
+                p.text_v(title, x, cy, 13.5, wt, col, w);
+            }
+        }
         p.pop();
     }
 
     /// Target place of the held row.
     fn drag_playlist_row(&mut self, n: usize) {
         let (view, scroll) = self.pl_view;
-        let my = self.my;
+        let (my, row_h) = (self.my, self.pl_row);
         if let Some(d) = self.pl_drag.as_mut().filter(|d| d.active && d.dropped.is_none()) {
-            let y = my - d.grab - view.y + scroll + TRACK_H * 0.5;
-            d.to = ((y / TRACK_H).floor().max(0.0) as usize).min(n.saturating_sub(1));
+            let y = my - d.grab - view.y + scroll + row_h * 0.5;
+            d.to = ((y / row_h).floor().max(0.0) as usize).min(n.saturating_sub(1));
         }
     }
 
@@ -573,40 +610,20 @@ impl S {
                 }
                 return true;
             }
-            RowKind::Fits(cur) => {
-                let tw_ = rr.w * 0.25;
-                for i in 0..4u8 {
-                    let t = R::new(rr.x + i as f32 * tw_, rr.y, tw_, rr.h);
-                    self.draw_fit(p, c, i, i == *cur, t);
-                    if live {
-                        rows_out.push((Id::Row(G_FIT, i as u16), t.inset(2.0)));
-                    }
-                }
+            RowKind::Fits(s) => {
+                self.draw_fit_tiles(p, c, s, rr, live, rows_out);
                 return true;
             }
-            RowKind::FitAdjustHead(modified) => {
-                p.text_v(&r.label, rr.x + 10.0, cy + 1.0, 12.0, W_SEMI, pal.t3, 120.0);
-                let rt = tw(&mut self.sel, Id::FitReset, if *modified { 1.0 } else { 0.0 });
-                rt.to(if *modified { 1.0 } else { 0.0 }, now, 0.28, if *modified { Ease::Spring } else { Ease::Out });
-                let k = rt.get(c);
-                if k > 0.01 {
-                    let reset = R::new(rr.r() - 8.0 - 66.0, cy - 11.0, 66.0, 22.0);
-                    let (hv, pr) = self.hp(Id::FitReset, c);
-                    p.push_alpha(k.min(1.0));
-                    p.push_scale((0.75 + 0.25 * k) * (1.0 - 0.06 * pr), reset.cx(), reset.cy());
-                    p.fill_rr(reset.x, reset.y, reset.w, reset.h, 11.0, pal.accent.with_a(0.10 + 0.09 * hv));
-                    p.icon(ic::UNDO, reset.x + 14.0, reset.cy(), 10.5, pal.accent);
-                    p.text_v("Reset", reset.x + 24.0, reset.cy(), 11.5, W_SEMI, pal.accent, 40.0);
-                    p.pop();
-                    p.pop_alpha();
-                    if live && *modified {
-                        rows_out.push((Id::FitReset, reset));
-                    }
-                }
+            RowKind::FitPad(s) => {
+                self.draw_fit_pad(p, c, s, rr, live, rows_out);
                 return true;
             }
-            RowKind::FitSlider(axis, scale) => {
-                self.draw_fit_slider(p, c, *axis, &r.label, *scale, rr, live, rows_out);
+            RowKind::FitSteps(s) => {
+                self.draw_fit_steps(p, c, s, rr, false, live, rows_out);
+                return true;
+            }
+            RowKind::FitFlat(s, back) => {
+                self.draw_fit_flat(p, c, s, *back, rr, live, rows_out);
                 return true;
             }
             RowKind::Get => {
@@ -759,136 +776,6 @@ impl S {
             _ => return false,
         }
         true
-    }
-
-    /// A small screen with a wide film on it, shown the way number `i` does it. What is cut off stays faintly visible
-    /// outside the screen, and the round sun tells whether the picture is pulled.
-    fn draw_fit(&mut self, p: &mut P, c: &Clock, i: u8, on: bool, t: R) {
-        let pal = p.pal;
-        let id = Id::Row(G_FIT, i as u16);
-        let (hv, pr) = self.hp(id, c);
-        let k = tw(&mut self.sel, id, if on { 1.0 } else { 0.0 });
-        k.to(if on { 1.0 } else { 0.0 }, c.now, 0.28, Ease::Out);
-        let k = k.get(c);
-        let (sw, sh) = ((t.w - 14.0).clamp(48.0, 64.0), 36.0);
-        let (cx, cy) = (t.cx(), t.y + 10.0 + sh * 0.5);
-        // The film is 2.39 : 1.
-        let fit = (sw, sw / 2.39);
-        let (fw, fh) = match i {
-            0 => fit,
-            1 => (sh * 2.39, sh),
-            2 => (sw, sh),
-            _ => (fit.0 * 0.56, fit.1 * 0.56),
-        };
-        p.push_scale(1.0 + 0.04 * hv - 0.05 * pr, cx, cy);
-        if fw > sw + 1.0 {
-            let peek = sw + 10.0;
-            if p.push_rr_mask(cx - peek * 0.5, cy - sh * 0.5, peek, sh, 4.0) {
-                p.push_alpha(0.22);
-                film_scene(p, cx, cy, fw, fh);
-                p.pop_alpha();
-                p.pop_layer();
-            }
-        }
-        p.fill_rr(cx - sw * 0.5, cy - sh * 0.5, sw, sh, 5.0, C::hex(0x0B0D12));
-        if p.push_rr_mask(cx - sw * 0.5, cy - sh * 0.5, sw, sh, 5.0) {
-            film_scene(p, cx, cy, fw, fh);
-            p.pop_layer();
-        }
-        p.stroke_rr(cx - sw * 0.5 - 0.5, cy - sh * 0.5 - 0.5, sw + 1.0, sh + 1.0, 5.5, pal.t1.with_a(0.28), 1.0);
-        if k > 0.01 {
-            let g = 1.0 + 2.0 * k;
-            p.stroke_rr(cx - sw * 0.5 - g, cy - sh * 0.5 - g, sw + 2.0 * g, sh + 2.0 * g, 5.0 + g, pal.accent.with_a(k), 2.0);
-        }
-        p.pop();
-        p.text_c(super::panels::FIT_NAMES[i as usize & 3], cx, t.b() - 13.0, 11.5, W_SEMI, pal.t2.mix(pal.accent, k).mix(pal.t1, (1.0 - k) * 0.5), t.w - 4.0);
-    }
-
-    /// Compact center-anchored bipolar slider for Zoom (0), Width (1), and Height (2).
-    /// Center notch marks 100%; accent fill grows outward from 100%; clicking the readout resets that axis.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_fit_slider(
-        &mut self,
-        p: &mut P,
-        c: &Clock,
-        axis: u8,
-        label: &str,
-        scale: f64,
-        rr: R,
-        live: bool,
-        rows_out: &mut Vec<(Id, R)>,
-    ) {
-        let pal = p.pal;
-        let cy = rr.cy();
-        let id = Id::FitSlider(axis);
-        let val_id = Id::FitVal(axis);
-        let pct = (scale * 100.0).round() as i32;
-        let modified = pct != 100;
-        let (hv, _) = self.hp(id, c);
-        let held = self.fit_drag == Some(axis);
-        let gt = tw(&mut self.item_w, id, 0.0);
-        gt.out(if held { 1.0 } else { 0.65 * hv }, c.now, 0.14);
-        let g = gt.get(c);
-
-        // Mini axis glyph + label.
-        let glyph_col = if modified { pal.accent } else { pal.t2.mix(pal.t1, hv * 0.5) };
-        glyph_fit_axis(p, rr.x + 16.0, cy, axis, glyph_col);
-        p.text_v(label, rr.x + 28.0, cy, 12.5, if modified { W_SEMI } else { W_REG }, pal.t1, 48.0);
-
-        // Bipolar track (center = 100%).
-        let x0 = rr.x + 80.0;
-        let x1 = (rr.r() - 54.0).max(x0 + 40.0);
-        let mid = (x0 + x1) * 0.5;
-        let f = scale_to_frac(scale);
-        let vt = tw(&mut self.sel, id, f);
-        if held {
-            vt.snap(f);
-        } else {
-            vt.out(f, c.now, 0.16);
-        }
-        let vx = x0 + (x1 - x0) * vt.get(c);
-        let th = 4.0 + 1.5 * g;
-        p.fill_rr(x0, cy - th * 0.5, x1 - x0, th, th * 0.5, pal.t1.with_a(0.15));
-        // Subtle 100% neutral center notch.
-        p.fill_rr(mid - 0.75, cy - 4.5, 1.5, 9.0, 0.75, pal.t1.with_a(0.28));
-        // Fill outward from the 100% center mark to the thumb.
-        let fill_l = mid.min(vx);
-        let fill_w = (vx - mid).abs();
-        if fill_w > 0.5 {
-            p.fill_rr(fill_l, cy - th * 0.5, fill_w, th, th * 0.5, pal.accent);
-        }
-        // Tactile thumb.
-        let thumb_col = if modified || held || hv > 0.05 {
-            pal.t2.mix(pal.accent, if modified || held { 1.0 } else { 0.4 + 0.6 * hv })
-        } else {
-            pal.t2.mix(pal.t1, 0.35)
-        };
-        let tr = 6.2 + 1.5 * g;
-        p.fill_circle(vx, cy + 0.8, tr, C::hex(0x000000).with_a(0.16));
-        p.fill_circle(vx, cy, tr, thumb_col);
-        p.fill_circle(vx, cy, 2.5 + 0.6 * g, WHITE.with_a(0.92));
-
-        // Percentage readout (clickable to reset this single axis when modified).
-        let val_r = R::new(rr.r() - 46.0, cy - 12.0, 40.0, 24.0);
-        let (vhv, vpr) = self.hp(val_id, c);
-        if modified {
-            p.push_scale(1.0 - 0.06 * vpr, val_r.cx(), cy);
-            if vhv > 0.01 {
-                p.fill_rr(val_r.x, val_r.y, val_r.w, val_r.h, 7.0, pal.accent.with_a(0.11 * vhv));
-            }
-            p.text_r(&format!("{pct}%"), val_r.r() - 4.0, cy, 12.0, W_SEMI, pal.accent, val_r.w - 4.0);
-            p.pop();
-        } else {
-            p.text_r("100%", val_r.r() - 4.0, cy, 12.0, W_REG, pal.t3, val_r.w - 4.0);
-        }
-
-        if live {
-            self.fit_geom[(axis as usize).min(2)] = (x0, x1);
-            rows_out.push((id, R::new(x0 - 10.0, rr.y + 1.0, (x1 - x0) + 20.0, rr.h - 2.0)));
-            if modified {
-                rows_out.push((val_id, val_r));
-            }
-        }
     }
 
     /// Folder button: something from this PC.
@@ -1136,30 +1023,5 @@ impl S {
             self.show_pill("Subtitle added", Some(ic::SUBS), None, false, now);
         }
         self.loaded_seen = n;
-    }
-}
-
-/// Crisp 12×12 vector glyphs for Zoom (diagonal expand), Width (↔), and Height (↕).
-fn glyph_fit_axis(p: &P, cx: f32, cy: f32, axis: u8, col: C) {
-    let sw = 1.4;
-    match axis {
-        0 => {
-            // Diagonal expand arrows (bottom-left <-> top-right)
-            p.line(cx - 4.0, cy + 4.0, cx + 4.0, cy - 4.0, col, sw);
-            p.polyline(&[(cx + 0.5, cy - 4.0), (cx + 4.0, cy - 4.0), (cx + 4.0, cy - 0.5)], col, sw);
-            p.polyline(&[(cx - 0.5, cy + 4.0), (cx - 4.0, cy + 4.0), (cx - 4.0, cy + 0.5)], col, sw);
-        }
-        1 => {
-            // Horizontal double-arrow ↔
-            p.line(cx - 4.8, cy, cx + 4.8, cy, col, sw);
-            p.polyline(&[(cx - 2.3, cy - 2.6), (cx - 4.8, cy), (cx - 2.3, cy + 2.6)], col, sw);
-            p.polyline(&[(cx + 2.3, cy - 2.6), (cx + 4.8, cy), (cx + 2.3, cy + 2.6)], col, sw);
-        }
-        _ => {
-            // Vertical double-arrow ↕
-            p.line(cx, cy - 4.8, cx, cy + 4.8, col, sw);
-            p.polyline(&[(cx - 2.6, cy - 2.3), (cx, cy - 4.8), (cx + 2.6, cy - 2.3)], col, sw);
-            p.polyline(&[(cx - 2.6, cy + 2.3), (cx, cy + 4.8), (cx + 2.6, cy + 2.3)], col, sw);
-        }
     }
 }

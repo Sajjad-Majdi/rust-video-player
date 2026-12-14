@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use rust_video_player::core::keymap::Modifiers;
-use rust_video_player::SubSlot;
+use rust_video_player::{PlayMode, SubSlot};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{
@@ -56,6 +56,8 @@ pub enum PipeCommand {
     SubText,
     Next,
     Prev,
+    PlayMode(PlayMode),
+    Close,
     PlMove {
         from: usize,
         to: usize,
@@ -429,6 +431,8 @@ pub fn parse_pipe_line(line: &str) -> Result<PipeCommand, String> {
         }
         "next" => Ok(PipeCommand::Next),
         "prev" => Ok(PipeCommand::Prev),
+        "playmode" | "mode" => parse_play_mode(rest).map(PipeCommand::PlayMode),
+        "close" => Ok(PipeCommand::Close),
         "plmove" => {
             let mut it = rest.split_whitespace();
             let from: usize = it
@@ -667,6 +671,17 @@ pub fn parse_pipe_key(spec: &str) -> Result<(u16, u16, Modifiers), String> {
 
     let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
     Ok((vk, scan, mods))
+}
+
+fn parse_play_mode(s: &str) -> Result<PlayMode, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "repeat_all" | "repeatall" | "all" => Ok(PlayMode::RepeatAll),
+        "repeat_one" | "repeatone" | "one" => Ok(PlayMode::RepeatOne),
+        "shuffle" => Ok(PlayMode::Shuffle),
+        _ => Err(format!(
+            "invalid play mode (expected repeat_all, repeat_one, or shuffle): {s}"
+        )),
+    }
 }
 
 fn parse_slot(s: &str) -> Result<SubSlot, String> {

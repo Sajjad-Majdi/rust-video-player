@@ -9,8 +9,10 @@
 
 pub mod anim;
 mod draw;
+mod fit;
 pub mod gfx;
 mod lists;
+mod music;
 mod updates;
 mod panels;
 mod subs;
@@ -20,7 +22,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use rust_video_player::core::keymap::{key_from_win32, seek_percent_command, KeyAction, KeyCode, Modifiers, UiAction};
-use rust_video_player::{clamp_speed, clamp_video_scale, clamp_volume, is_audio_path, is_subtitle_path, is_video_path, Command, PlayerState, SeekMode, Settings, SubSlot, SubtitleTrack};
+use rust_video_player::{clamp_speed, clamp_video_scale, clamp_volume, is_audio_path, is_subtitle_path, is_video_path, Command, PlayMode, PlayerState, SeekMode, Settings, SubSlot, SubtitleTrack};
 
 use crate::ui_api::{HitZone, MouseButton, PaintCx, PaintResult, RecentItem, Ui, UiData, UiEvent};
 
@@ -30,34 +32,6 @@ use theme::{lerp_pal, palette, Pal};
 
 #[allow(unused_imports)]
 pub use theme::stage_rgb;
-
-/// Piecewise-linear map from scale factor (`0.5..=2.0`) to slider fraction (`0.0..=1.0`),
-/// placing neutral `1.0` (100%) at the exact center (`0.5`).
-pub(super) fn scale_to_frac(scale: f64) -> f32 {
-    let s = clamp_video_scale(scale);
-    if s <= 1.0 {
-        ((s - 0.5) as f32).clamp(0.0, 0.5)
-    } else {
-        (0.5 + (s - 1.0) as f32 * 0.5).clamp(0.5, 1.0)
-    }
-}
-
-/// Inverse of `scale_to_frac`: maps `0.0 -> 0.5`, `0.5 -> 1.0`, `1.0 -> 2.0`,
-/// with an optional magnetic snap around `1.0` (`±3%`).
-pub(super) fn frac_to_scale(f: f32, snap: bool) -> f64 {
-    let f = f.clamp(0.0, 1.0) as f64;
-    let raw = if f <= 0.5 {
-        0.5 + f
-    } else {
-        1.0 + (f - 0.5) * 2.0
-    };
-    let v = clamp_video_scale(raw);
-    if snap && (v - 1.0).abs() <= 0.03 {
-        1.0
-    } else {
-        v
-    }
-}
 
 // ---------------------------------------------------------------- geometry & ids
 
@@ -106,6 +80,9 @@ pub const G_LANG: u8 = 7;
 pub const G_HIT: u8 = 8;
 pub const G_FIT: u8 = 9;
 
+/// A dragged file that is none of ours.
+const CANT_PLAY: &str = "Can't play this file";
+
 pub const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 pub const SUB_SIZES: [u32; 4] = [34, 42, 52, 64];
 
@@ -131,6 +108,8 @@ pub enum Id {
     Time,
     AvBtn,
     SpeedBtn,
+    /// Repeat all / repeat one / shuffle (music).
+    ModeBtn,
     FitBtn,
     MoreBtn,
     FullBtn,
@@ -162,9 +141,12 @@ pub enum Id {
     SubRetry,
     SubSync,
     SubSwap,
-    /// Picture size zoom / width / height sliders, single-axis reset value pill, and reset-all pill.
-    FitSlider(u8),
+    /// Picture size, each with its axis (0 size, 1 width, 2 height): the film and its edges, one step (true = more), the
+    /// value (a click puts it back to 100 %). `FitPad` is the board around the film.
+    FitGrab(u8),
+    FitStep(u8, bool),
     FitVal(u8),
+    FitPad(u8),
     FitReset,
     // overlays
     SugAdd,
@@ -221,6 +203,7 @@ impl Id {
                 | Id::Time
                 | Id::AvBtn
                 | Id::SpeedBtn
+                | Id::ModeBtn
                 | Id::FitBtn
                 | Id::MoreBtn
                 | Id::FullBtn
@@ -257,10 +240,15 @@ impl Id {
                 | Id::SubRetry
                 | Id::SubSync
                 | Id::SubSwap
-                | Id::FitSlider(_)
-                | Id::FitVal(_)
                 | Id::FitReset
-        )
+        ) || self.fit_axis().is_some()
+    }
+    /// Axis of the picture size that this part changes.
+    fn fit_axis(self) -> Option<u8> {
+        match self {
+            Id::FitGrab(a) | Id::FitStep(a, _) | Id::FitVal(a) | Id::FitPad(a) => Some(a),
+            _ => None,
+        }
     }
     fn is_sheet(self) -> bool {
         matches!(
@@ -272,7 +260,7 @@ impl Id {
     fn is_bg(self) -> bool {
         matches!(
             self,
-            Id::None | Id::DrawerBg | Id::TabBg | Id::BarBg | Id::PopupBg | Id::SheetBg | Id::SheetDim | Id::CardBg | Id::RecentsCard | Id::ResumePill
+            Id::None | Id::DrawerBg | Id::TabBg | Id::BarBg | Id::PopupBg | Id::FitPad(_) | Id::SheetBg | Id::SheetDim | Id::CardBg | Id::RecentsCard | Id::ResumePill
         )
     }
 }
@@ -355,8 +343,10 @@ impl Popup {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DragKind {
-    Video(PathBuf),
+    /// Opens: a video, a song or a folder.
+    Play(PathBuf),
     Sub(PathBuf),
+    /// Sound for the film that plays.
     Audio(PathBuf),
     Bad,
 }
@@ -537,9 +527,14 @@ pub(crate) struct S {
     pub slider_drag: Option<u8>,
     /// Left and right end of the tracks.
     pub slider_geom: [(f32, f32); 3],
-    /// Picture-size popup sliders: 0 zoom, 1 width, 2 height.
-    pub fit_drag: Option<u8>,
-    pub fit_geom: [(f32, f32); 3],
+    /// Picture size: the film in the hand, the step button that is held down.
+    pub fit_pull: Option<fit::Pull>,
+    pub fit_held: Option<fit::Hold>,
+    /// How far the board lets the real film through.
+    pub fit_ghost: Tween,
+    pub fit_last: u8,
+    /// Middle of the small screen and half of the film at 100 %.
+    pub fit_geom: (f32, f32, f32, f32),
     /// Subtitles on the picture: bottom, top.
     pub sub_view: [subs::SubView; 2],
     /// Until then an example shows the look that was just chosen.
@@ -588,7 +583,9 @@ pub(crate) struct S {
     pub last_full: bool,
 
     // playlist and subtitle places
-    pub pl_y: HashMap<(String, usize), Tween>,
+    /// Place and tags of every row that was seen.
+    pub pl_y: HashMap<(String, usize), [Tween; 2]>,
+    pub pl_row: f32,
     pub pl_drag: Option<lists::PlDrag>,
     /// Online results, one list per language.
     pub hit_lists: HashMap<String, lists::HitList>,
@@ -608,6 +605,10 @@ pub(crate) struct S {
     pub upd_tw: Tween,
     pub upd_open: bool,
     pub upd_seen: crate::ui_api::UpdateView,
+    pub mus: music::Music,
+    /// Play mode glyphs: now, before, since when.
+    pub mode_glyph: (char, char, f64),
+    pub mode_on: Tween,
 }
 
 impl S {
@@ -715,7 +716,10 @@ impl S {
             scroll_drag: None,
             slider_drag: None,
             slider_geom: Default::default(),
-            fit_drag: None,
+            fit_pull: None,
+            fit_held: None,
+            fit_ghost: Tween::new(0.0),
+            fit_last: 0,
             fit_geom: Default::default(),
             sub_view: Default::default(),
             sub_sample: 0.0,
@@ -753,6 +757,7 @@ impl S {
             delay_txt: Swap::default(),
             last_full: false,
             pl_y: HashMap::new(),
+            pl_row: lists::TRACK_H,
             pl_drag: None,
             hit_lists: HashMap::new(),
             drawer: None,
@@ -769,6 +774,9 @@ impl S {
             upd_tw: Tween::new(0.0),
             upd_open: false,
             upd_seen: Default::default(),
+            mus: music::Music::new(),
+            mode_glyph: (gfx::ic::REPEAT_ALL, gfx::ic::REPEAT_ALL, -10.0),
+            mode_on: Tween::new(0.0),
         }
     }
 
@@ -884,7 +892,6 @@ impl S {
                     self.cover_tw.snap(1.0);
                     self.start_tw.snap(0.0);
                 }
-                self.title.set(&st.title, now);
                 self.last_act = now;
                 self.pending_click = None;
                 self.skip = None;
@@ -900,8 +907,14 @@ impl S {
                 self.close_popup(now);
             }
         }
-        if self.title.cur != st.title && st.has_media() {
-            self.title.set(&st.title, now);
+        let pal = self.pal_to;
+        self.mus.sync(st, data, &pal, self.from_start, now);
+        if st.has_media() {
+            let song = if st.music { self.mus.tab_title(self.w) } else { None };
+            // The name of a song comes a moment later; the old one stays until then.
+            if song.is_some() || !st.music || self.title.cur.is_empty() {
+                self.title.set(song.as_deref().unwrap_or(&st.title), now);
+            }
         }
         if !st.has_media() {
             if self.had_media || !self.start_seen {
@@ -933,7 +946,7 @@ impl S {
         }
 
         // Resume pill, once per open.
-        if let Some(pos) = data.resumed_at {
+        if let Some(pos) = data.resumed_at.filter(|_| !st.music) {
             if self.resume_serial != data.open_serial && st.has_media() {
                 self.resume_serial = data.open_serial;
                 self.resume_at = Some(now);
@@ -942,7 +955,9 @@ impl S {
         }
 
         // Up next / Replay at the end of a file.
+        // Not for music: the host starts the next song by itself.
         let want_up = st.has_media()
+            && !st.music
             && st.eof_reached
             && st.has_next
             && data.settings.auto_next
@@ -956,7 +971,7 @@ impl S {
             self.upnext_at = None;
             self.upnext_tw.out(0.0, now, 0.25);
         }
-        let replay = st.has_media() && st.eof_reached && self.upnext_at.is_none() && st.error.is_none();
+        let replay = st.has_media() && !st.music && st.eof_reached && self.upnext_at.is_none() && st.error.is_none();
         self.replay_tw.to(if replay { 1.0 } else { 0.0 }, now, if replay { 0.3 } else { 0.2 }, Ease::Spring);
 
         self.sync_online(data, now);
@@ -1057,11 +1072,13 @@ impl S {
             || self.drawer_open()
             || self.seek_drag
             || self.vol_drag
-            || self.fit_drag.is_some()
+            || self.fit_pull.is_some()
+            || self.fit_held.is_some()
             || self.drag.is_some()
             || self.press_video.is_some()
             || (self.pointer_in && self.hover.is_chrome());
-        if !st.is_playing() || busy {
+        // Music has no picture that needs the room, only in full screen.
+        if !st.is_playing() || busy || (st.music && !st.fullscreen) {
             return true;
         }
         now < self.last_act + 2.5
@@ -1079,7 +1096,7 @@ impl S {
             }
         }
         let bar_m = if st.fullscreen { 16.0 } else { 12.0 };
-        let target = if vis && st.has_media() { 76.0 + bar_m + 8.0 } else { 0.0 };
+        let target = if vis && st.has_media() && !st.music { 76.0 + bar_m + 8.0 } else { 0.0 };
         self.sub_tw.out(target, now, 0.25);
         let px = (self.sub_tw.at(now) * self.dpi / 96.0).round() as u32;
         if px != self.sub_sent && st.has_media() {
@@ -1098,6 +1115,7 @@ impl S {
                 self.toggle_pause(st, now, out);
             }
         }
+        self.fit_tick(st, now, out);
         if let Some(t0) = self.upnext_at {
             if now >= t0 + 5.0 && st.has_next {
                 self.upnext_fired = data.open_serial;
@@ -1201,7 +1219,7 @@ impl S {
     /// Closes whatever floats over the film: a popup or the update card.
     pub fn close_popup(&mut self, now: f64) {
         self.pl_drag = None;
-        self.fit_drag = None;
+        (self.fit_pull, self.fit_held) = (None, None);
         self.upd_open = false;
         if let Some(mut p) = self.pop.take() {
             p.closing = true;
@@ -1350,6 +1368,7 @@ impl S {
             Id::SpeedBtn => self.toggle_popup(PopKind::Speed, None, now),
             Id::FitBtn => self.toggle_popup(PopKind::Fit, None, now),
             Id::MoreBtn => self.toggle_popup(PopKind::More, None, now),
+            Id::ModeBtn => self.next_mode(st, now, out),
             Id::FullBtn => out.push(Command::ToggleFullscreen),
             Id::Orb => out.push(Command::OpenDialog),
             Id::Recent(i) => {
@@ -1480,6 +1499,12 @@ impl S {
         );
     }
 
+    fn next_mode(&mut self, st: &PlayerState, now: f64, out: &mut Vec<Command>) {
+        let mode = st.play_mode.next();
+        out.push(Command::SetPlayMode { mode });
+        self.show_pill(mode.label(), Some(music::mode_icon(mode)), None, false, now);
+    }
+
     fn glide_to(&mut self, secs: f64, st: &PlayerState, now: f64) {
         if st.duration > 0.0 {
             let from = self.shown_pos(st, now);
@@ -1501,6 +1526,9 @@ impl S {
         }
         if let Some((target, _)) = self.pending_seek {
             return target;
+        }
+        if st.music {
+            return self.mus.pos.at(now);
         }
         st.position
     }
@@ -1553,45 +1581,6 @@ impl S {
         }
     }
 
-    fn fit_slide_to(&mut self, i: u8, x: f32, st: &PlayerState, out: &mut Vec<Command>) {
-        let (x0, x1) = self.fit_geom[(i as usize).min(2)];
-        if x1 > x0 {
-            let f = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
-            let v = frac_to_scale(f, true);
-            self.set_fit_axis(i, v, st, out);
-        }
-    }
-
-    fn step_fit_axis(&mut self, i: u8, delta: f64, st: &PlayerState, out: &mut Vec<Command>) {
-        let cur = match i {
-            0 => st.video_zoom,
-            1 => st.video_scale_x,
-            _ => st.video_scale_y,
-        };
-        let next = clamp_video_scale(((cur + delta) * 20.0).round() / 20.0);
-        self.set_fit_axis(i, next, st, out);
-    }
-
-    fn set_fit_axis(&mut self, i: u8, val: f64, st: &PlayerState, out: &mut Vec<Command>) {
-        let v = clamp_video_scale(val);
-        let (mut z, mut sx, mut sy) = (st.video_zoom, st.video_scale_x, st.video_scale_y);
-        match i {
-            0 => z = v,
-            1 => sx = v,
-            _ => sy = v,
-        }
-        if (z - st.video_zoom).abs() >= 0.005
-            || (sx - st.video_scale_x).abs() >= 0.005
-            || (sy - st.video_scale_y).abs() >= 0.005
-        {
-            out.push(Command::SetVideoTransform {
-                zoom: z,
-                scale_x: sx,
-                scale_y: sy,
-            });
-        }
-    }
-
     // ------------------------------------------------------------ input
 
     fn mouse_move(&mut self, x: f32, y: f32, st: &PlayerState, data: &UiData, now: f64, out: &mut Vec<Command>) {
@@ -1622,9 +1611,7 @@ impl S {
         if let Some(i) = self.slider_drag {
             self.slide_to(i, x, data, now, out);
         }
-        if let Some(i) = self.fit_drag {
-            self.fit_slide_to(i, x, st, out);
-        }
+        self.fit_move(x, y, st, out);
         if let Some((sy, off)) = self.scroll_drag {
             if let Some((r, _, _)) = self.sheet_geom {
                 let max = (self.sheet_content_h - r.h).max(1.0);
@@ -1649,9 +1636,9 @@ impl S {
             self.list_move(y, data, now);
         }
         let holding = self.pl_drag.as_ref().map(|d| d.active).unwrap_or(false);
-        let id = match (self.slider_drag, self.fit_drag) {
+        let id = match (self.slider_drag, &self.fit_pull) {
             (Some(i), _) => Id::Slider(i),
-            (_, Some(i)) => Id::FitSlider(i),
+            (_, Some(d)) => Id::FitGrab(d.axis),
             (None, None) if holding => Id::DrawerBg,
             (None, None) => self.hit_id(x, y),
         };
@@ -1669,7 +1656,7 @@ impl S {
         self.vol_knob.out(if matches!(id, Id::VolSlider) || self.vol_drag { 1.0 } else { 0.0 }, now, 0.15);
         // Popup rows: the highlight follows the pointer and glides.
         if let Some(pop) = &mut self.pop {
-            if matches!(id, Id::FitSlider(_) | Id::FitVal(_) | Id::FitReset) {
+            if id.fit_axis().is_some() || id == Id::FitReset {
                 pop.hl_a.out(0.0, now, 0.12);
             } else if let Some(i) = self.pop_rows.iter().position(|(rid, _)| *rid == id) {
                 let r = self.pop_rows[i].1;
@@ -1685,7 +1672,7 @@ impl S {
         if id != self.tip_block {
             self.tip_block = Id::None;
         }
-        let tip = if (self.pop.is_some() && !matches!(id, Id::SubFile | Id::AudioFile | Id::FitVal(_))) || self.upd_open || self.seek_drag || self.vol_drag || self.fit_drag.is_some() || id == self.tip_block {
+        let tip = if (self.pop.is_some() && !matches!(id, Id::SubFile | Id::AudioFile | Id::FitVal(_) | Id::FitReset)) || self.upd_open || self.seek_drag || self.vol_drag || self.fit_pull.is_some() || id == self.tip_block {
             None
         } else {
             self.tip_for(id, st, data)
@@ -1764,8 +1751,10 @@ impl S {
             Id::AudioFile => s("Sound file from this PC", ""),
             Id::ListBtn => s("Playlist", ""),
             Id::SpeedBtn => s("Speed", "[  ]"),
+            Id::ModeBtn => s(st.play_mode.label(), "R"),
             Id::FitBtn => s("Picture size", ""),
-            Id::FitVal(_) => s("Reset to 100%", ""),
+            Id::FitVal(a) if ([st.video_zoom, st.video_scale_x, st.video_scale_y][a.min(2) as usize] - 1.0).abs() >= 0.005 => s("Reset to 100%", ""),
+            Id::FitReset => s("Reset all", ""),
             Id::MoreBtn => s("More", ""),
             Id::FullBtn => {
                 if st.fullscreen {
@@ -1811,7 +1800,7 @@ impl S {
             p.hl_a.out(0.0, now, 0.12);
         }
         // Controls hide 0.6 s after the pointer leaves a playing window.
-        if st.is_playing() && !self.seek_drag && !self.vol_drag && self.fit_drag.is_none() {
+        if st.is_playing() && !self.seek_drag && !self.vol_drag && self.fit_pull.is_none() {
             self.last_act = self.last_act.min(now - 2.5 + 0.6);
         }
     }
@@ -1908,10 +1897,8 @@ impl S {
                 self.slider_drag = Some(i);
                 self.slide_to(i, x, data, now, out);
             }
-            Id::FitSlider(i) => {
-                self.fit_drag = Some(i);
-                self.fit_slide_to(i, x, st, out);
-            }
+            Id::FitGrab(a) => self.fit_press(a, x, y, st),
+            Id::FitStep(a, up) => self.fit_hold(a, up, st, now, out),
             Id::SheetScroll => {
                 if let Some((r, _, _)) = self.sheet_geom {
                     let track = r.h;
@@ -1970,7 +1957,7 @@ impl S {
             self.release(now);
             return;
         }
-        if self.scroll_drag.take().is_some() || self.slider_drag.take().is_some() || self.fit_drag.take().is_some() {
+        if self.scroll_drag.take().is_some() || self.slider_drag.take().is_some() || self.fit_pull.take().is_some() || self.fit_held.take().is_some() {
             self.release(now);
             return;
         }
@@ -1998,9 +1985,9 @@ impl S {
             return;
         }
         let id = self.hit_id(x, y);
-        if let Id::FitSlider(i) = id {
-            self.fit_drag = None;
-            self.set_fit_axis(i, 1.0, st, out);
+        if let Id::FitGrab(a) | Id::FitPad(a) = id {
+            self.fit_pull = None;
+            self.set_fit_axis(a, 1.0, st, out);
             return;
         }
         if (id == Id::None || (id == Id::TabBg && st.fullscreen && y < 36.0))
@@ -2020,7 +2007,7 @@ impl S {
         let id = self.hit_id(x, y);
         // Two-finger touchpad pinch-to-zoom (Windows Precision Touchpad sends WM_MOUSEWHEEL + MK_CONTROL)
         // and Ctrl+Wheel zoom the video smoothly.
-        if mods.ctrl && st.has_media() && !self.sheet_open {
+        if mods.ctrl && st.has_media() && !st.music && !self.sheet_open {
             let next = if delta.abs() >= 0.9 {
                 self.zoom_acc = 0.0;
                 let step = 0.05 * delta.signum() as f64;
@@ -2055,9 +2042,9 @@ impl S {
         }
         if let Some(pop) = &mut self.pop {
             if id.is_popup() {
-                if let Id::FitSlider(i) | Id::FitVal(i) = id {
+                if let Some(a) = id.fit_axis() {
                     let step = if delta > 0.0 { 0.05 } else { -0.05 };
-                    self.step_fit_axis(i, step, st, out);
+                    self.step_fit_axis(a, step, st, out);
                     return;
                 }
                 // A list of results takes the wheel until it is at its end.
@@ -2233,6 +2220,12 @@ impl S {
                         }
                     }
                 }
+                UiAction::NextPlayMode => {
+                    if st.music && !repeat {
+                        self.flash_press(Id::ModeBtn, now);
+                        self.next_mode(st, now, out);
+                    }
+                }
             },
             None => {}
         }
@@ -2320,14 +2313,16 @@ impl S {
                 self.show_pill("Speed 1\u{00D7}", Some(gfx::ic::SPEED), None, false, now);
             }
             Command::CycleSub => {
+                let name = if st.music { "Lyrics" } else { "Subtitles" };
                 if st.subtitle_tracks.is_empty() {
-                    self.show_pill("No subtitles", Some(gfx::ic::SUBS), None, false, now);
+                    self.show_pill(if st.music { "No lyrics" } else { "No subtitles" }, Some(gfx::ic::SUBS), None, false, now);
                     return;
                 }
                 let next = st.next_subtitle_cycle_target();
                 let text = match next.and_then(|id| st.subtitle_tracks.iter().find(|t| t.id == id)) {
-                    Some(t) => format!("Subtitles: {}", track_label(&t.title, t.lang.as_deref(), t.id)),
-                    None => "Subtitles off".to_string(),
+                    Some(_) if st.music && st.subtitle_tracks.len() == 1 => "Lyrics on".to_string(),
+                    Some(t) => format!("{}: {}", name, track_label(&t.title, t.lang.as_deref(), t.id)),
+                    None => format!("{} off", name),
                 };
                 self.show_pill(&text, Some(gfx::ic::SUBS), None, false, now);
             }
@@ -2348,12 +2343,14 @@ impl S {
             }
             Command::AdjustSubDelay { delta } => {
                 let v = ((st.sub_delay + delta) * 10.0).round() / 10.0;
-                self.show_pill(&format!("Subtitle delay {}", fmt_delay(v)), Some(gfx::ic::SUBS), None, false, now);
+                self.show_pill(&format!("{} delay {}", if st.music { "Lyrics" } else { "Subtitle" }, fmt_delay(v)), Some(gfx::ic::SUBS), None, false, now);
             }
             Command::ToggleAlwaysOnTop => {
                 self.toggle_pin(st, now, out);
                 return;
             }
+            // A song has no pictures to step through.
+            Command::FrameStep { .. } if st.music => return,
             Command::Next => {
                 if !st.has_next {
                     self.show_pill("This is the last file in the folder", Some(gfx::ic::NEXT), None, false, now);
@@ -2416,13 +2413,13 @@ impl S {
                         return true;
                     }
                 }
-                let idx = match k {
+                let mut idx = match k {
                     KeyCode::Up => cur.map(|i| (i + n - 1) % n).unwrap_or(n - 1),
                     KeyCode::Tab if mods.shift => cur.map(|i| (i + n - 1) % n).unwrap_or(n - 1),
                     KeyCode::Down | KeyCode::Tab => cur.map(|i| (i + 1) % n).unwrap_or(0),
                     _ => {
                         if let Some(i) = cur {
-                            if let Id::FitSlider(axis) = self.pop_rows[i].0 {
+                            if let Id::FitVal(axis) = self.pop_rows[i].0 {
                                 let step = if k == KeyCode::Right { 0.05 } else { -0.05 };
                                 self.step_fit_axis(axis, step, st, out);
                                 return true;
@@ -2467,6 +2464,12 @@ impl S {
                         }
                     }
                 };
+                // The film and the small plus and minus are for the mouse: the value takes the arrows.
+                let mouse_only = |i: usize| matches!(self.pop_rows[i].0, Id::FitPad(_) | Id::FitGrab(_) | Id::FitStep(..));
+                let back = k == KeyCode::Up || (k == KeyCode::Tab && mods.shift);
+                while mouse_only(idx) && (0..n).any(|i| !mouse_only(i)) {
+                    idx = if back { (idx + n - 1) % n } else { (idx + 1) % n };
+                }
                 let r = self.pop_rows[idx].1;
                 let fixed = matches!(self.pop_rows[idx].0, Id::ListSort | Id::ListAuto | Id::ListFolder);
                 let pop = self.pop.as_mut().unwrap();
@@ -2541,7 +2544,7 @@ impl S {
     }
 
     fn drag_enter(&mut self, x: f32, y: f32, paths: &[PathBuf], st: &PlayerState, now: f64) {
-        let kind = classify(paths, st.has_media());
+        let kind = classify(paths, st);
         if kind == DragKind::Bad {
             // The label turns red and shakes once.
             self.bad_at = now;
@@ -2553,14 +2556,18 @@ impl S {
     }
 
     fn drop(&mut self, y: f32, paths: &[PathBuf], st: &PlayerState, now: f64, out: &mut Vec<Command>) {
-        let kind = classify(paths, st.has_media());
+        let kind = classify(paths, st);
         self.drag = None;
         self.drag_tw.out(0.0, now, 0.2);
         match kind {
-            DragKind::Video(p) => {
+            DragKind::Play(p) => {
                 self.close_popup(now);
                 self.close_sheet(now);
                 out.push(Command::OpenFile { path: p });
+            }
+            DragKind::Sub(path) if st.music => {
+                self.show_pill("Lyrics added", Some(gfx::ic::SUBS), None, false, now);
+                out.push(Command::AddSubFileIn { slot: SubSlot::Bottom, path });
             }
             DragKind::Sub(p) => {
                 // One file goes where it is dropped; of two files the second one takes the other place.
@@ -2585,7 +2592,7 @@ impl S {
             DragKind::Bad => {
                 self.bad_at = now;
                 if st.has_media() {
-                    self.show_pill("Not a video", None, None, true, now);
+                    self.show_pill(CANT_PLAY, None, None, true, now);
                 }
             }
         }
@@ -2594,22 +2601,20 @@ impl S {
 
 // ---------------------------------------------------------------- free helpers
 
-pub fn classify(paths: &[PathBuf], has_media: bool) -> DragKind {
-    if let Some(v) = paths.iter().find(|p| is_video_path(p)) {
-        return DragKind::Video(v.clone());
+/// What a dropped file is for: a sound file goes with a film, everywhere else it plays.
+pub fn classify(paths: &[PathBuf], st: &PlayerState) -> DragKind {
+    let find = |f: fn(&Path) -> bool| paths.iter().find(|p| f(p)).cloned();
+    if let Some(p) = find(is_video_path).or_else(|| find(Path::is_dir)) {
+        return DragKind::Play(p);
     }
-    if let Some(d) = paths.iter().find(|p| p.is_dir()) {
-        return DragKind::Video(d.clone());
+    if let Some(p) = find(is_subtitle_path).filter(|_| st.has_media()) {
+        return DragKind::Sub(p);
     }
-    if has_media {
-        if let Some(s) = paths.iter().find(|p| is_subtitle_path(p)) {
-            return DragKind::Sub(s.clone());
-        }
-        if let Some(a) = paths.iter().find(|p| is_audio_path(p)) {
-            return DragKind::Audio(a.clone());
-        }
+    match find(is_audio_path) {
+        Some(p) if st.has_media() && !st.music => DragKind::Audio(p),
+        Some(p) => DragKind::Play(p),
+        None => DragKind::Bad,
     }
-    DragKind::Bad
 }
 
 pub fn vol_glyph(vol: f64, muted: bool) -> char {
@@ -2833,7 +2838,7 @@ impl Ui for PlayerUi {
                     s.pending_click = None;
                     s.scroll_drag = None;
                     s.slider_drag = None;
-                    s.fit_drag = None;
+                    (s.fit_pull, s.fit_held) = (None, None);
                     s.pl_drag = None;
                     s.release(now);
                 }
@@ -2870,7 +2875,7 @@ mod tests {
     use super::*;
     use rust_video_player::Keymap;
 
-    fn data<'a>(s: &'a Settings, k: &'a Keymap, serial: u64) -> UiData<'a> {
+    pub(super) fn data<'a>(s: &'a Settings, k: &'a Keymap, serial: u64) -> UiData<'a> {
         UiData {
             settings: s,
             keymap: k,
@@ -2888,10 +2893,11 @@ mod tests {
             playlist: &[],
             update: Box::leak(Box::default()),
             sub_text: Box::leak(Box::default()),
+            music: Box::leak(Box::default()),
         }
     }
 
-    fn playing() -> PlayerState {
+    pub(super) fn playing() -> PlayerState {
         let mut st = PlayerState::default();
         st.path = Some("C:\\v\\a.mkv".into());
         st.title = "a".into();
@@ -2904,6 +2910,147 @@ mod tests {
 
     fn key(ui: &mut PlayerUi, vk: u16, scan: u16, st: &PlayerState, d: &UiData, now: f64) -> Vec<Command> {
         ui.event(UiEvent::Key { vk, scan, mods: Modifiers::NONE, repeat: false }, st, d, now)
+    }
+
+    fn song() -> PlayerState {
+        let mut st = playing();
+        st.path = Some("C:\\m\\a.mp3".into());
+        (st.music, st.has_next, st.has_prev) = (true, true, true);
+        (st.playlist_index, st.playlist_count) = (Some(0), 2);
+        st
+    }
+
+    /// Really paints, into a picture in memory on the software renderer.
+    struct Canvas {
+        dc: windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+        dw: windows::Win32::Graphics::DirectWrite::IDWriteFactory,
+    }
+
+    impl Canvas {
+        fn new(w: u32, h: u32) -> Canvas {
+            use windows::core::Interface;
+            use windows::Win32::Graphics::Direct2D::{Common::*, *};
+            use windows::Win32::Graphics::{Direct3D::*, Direct3D11::*, DirectWrite::*, Dxgi::Common::*, Dxgi::IDXGIDevice};
+            unsafe {
+                let mut dev: Option<ID3D11Device> = None;
+                let none = windows::Win32::Foundation::HMODULE::default();
+                D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, none, D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, None).unwrap();
+                let dxgi: IDXGIDevice = dev.unwrap().cast().unwrap();
+                let f: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
+                let dc = f.CreateDevice(&dxgi).unwrap().CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE).unwrap();
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                    ..Default::default()
+                };
+                dc.SetTarget(&dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props).unwrap());
+                Canvas { dc, dw: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap() }
+            }
+        }
+
+        /// Frames from `from` on until nothing moves (or two seconds), like the host does it.
+        fn settle(&self, ui: &mut PlayerUi, st: &PlayerState, data: impl Fn() -> UiData<'static>, from: f64, w: f32, h: f32) -> PaintResult {
+            let mut res = PaintResult::default();
+            for i in 0..60 {
+                let now = from + i as f64 / 30.0;
+                ui.event(UiEvent::Tick, st, &data(), now);
+                unsafe { self.dc.BeginDraw() };
+                res = ui.paint(&mut PaintCx { d2d: &self.dc, dwrite: &self.dw, width: w, height: h, dpi: 96.0, data: data() }, st, now);
+                unsafe { self.dc.EndDraw(None, None).unwrap() };
+            }
+            res
+        }
+    }
+
+    fn forever<T>(v: T) -> &'static T {
+        Box::leak(Box::new(v))
+    }
+
+    #[test]
+    fn the_bar_and_the_playlist_show_what_fits_the_file() {
+        let (s, k) = (forever(Settings::default()), forever(Keymap::default_keymap()));
+        let names = forever(vec!["a".to_string(), "b".to_string()]);
+        let tags = |t: &str, a: &str| rust_video_player::TrackInfo { title: t.into(), artist: a.into(), album: String::new(), duration: Some(100.0) };
+        let mv = forever(crate::ui_api::MusicView { serial: 2, track: tags("Song", "Artist"), cover_done: true, tracks: vec![tags("Song", "Artist"), tags("Other", "")], ..Default::default() });
+        let d = |serial: u64| move || UiData { playlist: names, music: mv, ..data(s, k, serial) };
+        let c = Canvas::new(1280, 720);
+        let mut ui = PlayerUi::with_font(None);
+        let here = |ui: &PlayerUi, ids: &[Id]| ids.iter().map(|i| ui.rect_of(*i).is_some()).collect::<Vec<_>>();
+        let ids = [Id::ModeBtn, Id::AvBtn, Id::FitBtn, Id::SpeedBtn, Id::ListBtn, Id::ListAuto, Id::Row(G_LIST, 1)];
+
+        let film = playing();
+        c.settle(&mut ui, &film, d(1), 1.0, 1280.0, 720.0);
+        ui.s.toggle_drawer(3.0);
+        c.settle(&mut ui, &film, d(1), 3.1, 1280.0, 720.0);
+        assert_eq!(here(&ui, &ids), [false, true, true, true, true, true, true]);
+        // A song: the play mode comes, sound tracks, picture size and the switch for videos go.
+        let mut st = song();
+        c.settle(&mut ui, &st, d(2), 6.0, 1280.0, 720.0);
+        assert_eq!(here(&ui, &ids), [true, false, false, true, true, false, true]);
+        let (next, mode) = (ui.rect_of(Id::Play).unwrap(), ui.rect_of(Id::ModeBtn).unwrap());
+        assert!(mode.x > next.x && mode.x - next.x < 100.0, "beside Play and Next");
+        assert_eq!(ui.s.title.cur, "Artist - Song");
+        // The smallest window still has it, a bar that is shorter has it in More.
+        ui.s.close_drawer(9.0);
+        c.settle(&mut ui, &st, d(2), 9.1, 480.0, 270.0);
+        assert!(here(&ui, &[Id::Prev, Id::Play, Id::Next, Id::ModeBtn, Id::VolIcon, Id::ListBtn]).iter().all(|v| *v));
+        ui.s.toggle_drawer(12.0);
+        c.settle(&mut ui, &st, d(2), 12.1, 720.0, 480.0);
+        assert_eq!(here(&ui, &[Id::ModeBtn, Id::MoreBtn]), [false, true]);
+        ui.s.toggle_popup(PopKind::More, None, 15.0);
+        c.settle(&mut ui, &st, d(2), 15.1, 720.0, 480.0);
+        assert_eq!(here(&ui, &[Id::Row(G_MORE, 5), Id::Row(G_MORE, 4)]), [true, false]);
+        // Paused and at rest: no frames, no timer.
+        ui.s.close_popup(18.0);
+        st.paused = true;
+        let res = c.settle(&mut ui, &st, d(2), 18.1, 1280.0, 720.0);
+        assert!(!res.animating && res.wake_at.is_none(), "{res:?}");
+    }
+
+    #[test]
+    fn play_mode_button_and_key_go_one_mode_further_only_in_music() {
+        let (s, k) = (Settings::default(), Keymap::default_keymap());
+        let d = data(&s, &k, 1);
+        let mut st = song();
+        let mut ui = PlayerUi::with_font(None);
+        let mut out = Vec::new();
+        ui.s.activate(Id::ModeBtn, &st, &d, 1.0, &mut out);
+        assert_eq!(out, [Command::SetPlayMode { mode: PlayMode::RepeatOne }]);
+        assert_eq!(ui.s.pill.as_ref().unwrap().text, "Repeat one");
+        st.play_mode = PlayMode::RepeatOne;
+        let r = |ui: &mut PlayerUi, st: &PlayerState, repeat: bool| ui.event(UiEvent::Key { vk: 0xC2, scan: 0x13, mods: Modifiers::NONE, repeat }, st, &d, 2.0);
+        assert!(r(&mut ui, &st, false).contains(&Command::SetPlayMode { mode: PlayMode::Shuffle }));
+        assert!(!r(&mut ui, &st, true).iter().any(|c| matches!(c, Command::SetPlayMode { .. })), "held down it does not race");
+        assert!(!r(&mut ui, &playing(), false).iter().any(|c| matches!(c, Command::SetPlayMode { .. })));
+    }
+
+    #[test]
+    fn music_has_no_up_next_no_replay_no_resume_and_keeps_its_bar() {
+        let (s, k) = (Settings::default(), Keymap::default_keymap());
+        let mut d = data(&s, &k, 1);
+        d.resumed_at = Some(40.0);
+        let mut st = song();
+        let mut ui = PlayerUi::with_font(None);
+        ui.event(UiEvent::MouseMove { x: 300.0, y: 200.0 }, &st, &d, 0.0);
+        ui.event(UiEvent::Tick, &st, &d, 20.0);
+        assert!(ui.s.chrome_on && !ui.s.hide_cursor, "there is no picture to free");
+        assert!(ui.s.resume_at.is_none());
+        st.eof_reached = true;
+        for t in [21.0, 24.0, 30.0] {
+            let out = ui.event(UiEvent::Tick, &st, &d, t);
+            assert!(!out.contains(&Command::Next), "the host starts the next song");
+        }
+        assert!(ui.s.upnext_at.is_none() && ui.s.replay_tw.target() == 0.0);
+        // In full screen it hides like with a film.
+        (st.eof_reached, st.fullscreen) = (false, true);
+        ui.event(UiEvent::StateChanged, &st, &d, 31.0);
+        ui.event(UiEvent::Tick, &st, &d, 40.0);
+        assert!(!ui.s.chrome_on);
+        // Ctrl+wheel is for the picture; here it stays the volume.
+        let out = ui.event(UiEvent::Wheel { x: 300.0, y: 200.0, delta: -1.0, mods: Modifiers::CTRL }, &st, &d, 41.0);
+        assert!(out.iter().any(|c| matches!(c, Command::SetVolume { .. })) && !out.iter().any(|c| matches!(c, Command::SetVideoTransform { .. })));
     }
 
     #[test]
@@ -2941,57 +3088,101 @@ mod tests {
         assert!(out.contains(&Command::SetVolume { volume: 200.0 }));
     }
 
-    #[test]
-    fn picture_size_scale_mapping_wheel_and_reset() {
-        assert!((scale_to_frac(0.5) - 0.0).abs() < 1e-4);
-        assert!((scale_to_frac(1.0) - 0.5).abs() < 1e-4);
-        assert!((scale_to_frac(2.0) - 1.0).abs() < 1e-4);
-        assert_eq!(frac_to_scale(0.0, true), 0.5);
-        assert_eq!(frac_to_scale(0.5, true), 1.0);
-        assert_eq!(frac_to_scale(0.51, true), 1.0); // magnetic snap around 100%
-        assert_eq!(frac_to_scale(0.75, true), 1.5);
-        assert_eq!(frac_to_scale(1.0, true), 2.0);
+    /// The board as it is drawn at a place, without drawing it.
+    fn fit_board(ui: &mut PlayerUi, parts: &[(Id, R)]) {
+        ui.s.fit_geom = (200.0, 150.0, 80.0, 45.0);
+        ui.s.hits = vec![Hit { r: R::new(0.0, 0.0, 400.0, 300.0), id: Id::PopupBg, focus: false }];
+        ui.s.hits.extend(parts.iter().map(|(id, r)| Hit { r: *r, id: *id, focus: false }));
+        ui.s.pop_rows = parts.to_vec();
+    }
 
+    fn tf(zoom: f64, scale_x: f64, scale_y: f64) -> Command {
+        Command::SetVideoTransform { zoom, scale_x, scale_y }
+    }
+
+    #[test]
+    fn the_film_is_pulled_at_its_edges_and_corners() {
+        let (s, k) = (Settings::default(), Keymap::default_keymap());
+        let d = data(&s, &k, 1);
+        let mut st = playing();
+        let mut ui = PlayerUi::with_font(None);
+        ui.event(UiEvent::StateChanged, &st, &d, 0.9);
+        ui.s.toggle_popup(PopKind::Fit, None, 1.0);
+        let film = (Id::FitGrab(0), R::new(120.0, 105.0, 160.0, 90.0));
+        let right = (Id::FitGrab(1), R::new(268.0, 120.0, 24.0, 60.0));
+        let top = (Id::FitGrab(2), R::new(140.0, 93.0, 120.0, 24.0));
+        fit_board(&mut ui, &[(Id::FitPad(0), R::new(50.0, 70.0, 300.0, 160.0)), film, right, top]);
+        let (l, m) = (MouseButton::Left, Modifiers::NONE);
+        let drag = |ui: &mut PlayerUi, st: &PlayerState, a: (f32, f32), b: (f32, f32), now: f64| {
+            ui.event(UiEvent::MouseDown { x: a.0, y: a.1, button: l, mods: m }, st, &d, now);
+            let out = ui.event(UiEvent::MouseMove { x: b.0, y: b.1 }, st, &d, now + 0.05);
+            assert!(ui.s.fit_pull.is_some());
+            ui.event(UiEvent::MouseUp { x: b.0, y: b.1, button: l, mods: m }, st, &d, now + 0.1);
+            assert!(ui.s.fit_pull.is_none());
+            assert!(!out.contains(&Command::WindowStartDrag));
+            out
+        };
+        // Right edge out: only the width. Top edge up: only the height. The film itself: the size.
+        assert!(drag(&mut ui, &st, (280.0, 150.0), (304.0, 150.0), 1.1).contains(&tf(1.0, 1.3, 1.0)));
+        assert!(drag(&mut ui, &st, (200.0, 105.0), (200.0, 87.0), 2.1).contains(&tf(1.0, 1.0, 1.4)));
+        assert!(drag(&mut ui, &st, (240.0, 140.0), (272.0, 140.0), 3.1).contains(&tf(1.2, 1.0, 1.0)));
+        // Near 100 % it holds on.
+        assert!(!drag(&mut ui, &st, (280.0, 150.0), (282.0, 150.0), 4.1).iter().any(|c| matches!(c, Command::SetVideoTransform { .. })));
+        // A double click on an edge puts that direction back.
+        (st.video_zoom, st.video_scale_x) = (1.25, 0.85);
+        let out = ui.event(UiEvent::DoubleClick { x: 280.0, y: 150.0, button: l }, &st, &d, 5.1);
+        assert!(out.contains(&tf(1.25, 1.0, 1.0)), "{out:?}");
+    }
+
+    #[test]
+    fn picture_size_steps_hold_wheel_keys_and_reset() {
         let mut s = Settings::default();
         s.video_fit = "fill".into();
         let k = Keymap::default_keymap();
         let d = data(&s, &k, 1);
         let mut st = playing();
-        st.video_zoom = 1.25;
-        st.video_scale_x = 0.85;
+        (st.video_zoom, st.video_scale_x) = (1.25, 0.85);
         let mut ui = PlayerUi::with_font(None);
         ui.event(UiEvent::StateChanged, &st, &d, 0.9);
         ui.s.toggle_popup(PopKind::Fit, None, 1.0);
-        let sl0 = R::new(100.0, 200.0, 180.0, 32.0);
-        let val1 = R::new(290.0, 236.0, 40.0, 24.0);
-        let rst = R::new(260.0, 160.0, 66.0, 22.0);
-        ui.s.hits = vec![
-            Hit { r: sl0, id: Id::FitSlider(0), focus: false },
-            Hit { r: val1, id: Id::FitVal(1), focus: false },
-            Hit { r: rst, id: Id::FitReset, focus: false },
-        ];
-        // Wheel over Zoom slider nudges by +5%.
-        let out = ui.event(UiEvent::Wheel { x: sl0.cx(), y: sl0.cy(), delta: 1.0, mods: Modifiers::NONE }, &st, &d, 1.1);
-        assert!(out.contains(&Command::SetVideoTransform { zoom: 1.30, scale_x: 0.85, scale_y: 1.0 }), "{out:?}");
-        // Clicking Width value pill resets only Width back to 100%.
-        ui.event(UiEvent::MouseDown { x: val1.cx(), y: val1.cy(), button: MouseButton::Left, mods: Modifiers::NONE }, &st, &d, 1.2);
-        let out = ui.event(UiEvent::MouseUp { x: val1.cx(), y: val1.cy(), button: MouseButton::Left, mods: Modifiers::NONE }, &st, &d, 1.25);
-        assert!(out.contains(&Command::SetVideoTransform { zoom: 1.25, scale_x: 1.0, scale_y: 1.0 }), "{out:?}");
-        // Clicking Reset restores Fit + 100% on all axes.
-        ui.event(UiEvent::MouseDown { x: rst.cx(), y: rst.cy(), button: MouseButton::Left, mods: Modifiers::NONE }, &st, &d, 1.3);
-        let out = ui.event(UiEvent::MouseUp { x: rst.cx(), y: rst.cy(), button: MouseButton::Left, mods: Modifiers::NONE }, &st, &d, 1.35);
-        assert!(out.contains(&Command::SetVideoTransform { zoom: 1.0, scale_x: 1.0, scale_y: 1.0 }), "{out:?}");
+        let plus = (Id::FitStep(0, true), R::new(60.0, 240.0, 30.0, 40.0));
+        let val = (Id::FitVal(1), R::new(130.0, 240.0, 40.0, 40.0));
+        let rst = (Id::FitReset, R::new(350.0, 240.0, 34.0, 40.0));
+        fit_board(&mut ui, &[(Id::FitPad(0), R::new(50.0, 70.0, 300.0, 160.0)), plus, val, rst]);
+        let (l, m) = (MouseButton::Left, Modifiers::NONE);
+        let down = |ui: &mut PlayerUi, st: &PlayerState, r: R, now: f64| ui.event(UiEvent::MouseDown { x: r.cx(), y: r.cy(), button: l, mods: m }, st, &d, now);
+        let up = |ui: &mut PlayerUi, st: &PlayerState, r: R, now: f64| ui.event(UiEvent::MouseUp { x: r.cx(), y: r.cy(), button: l, mods: m }, st, &d, now);
+        // One step at once; held down it goes on, one percent after the other, until the button is let go.
+        assert!(down(&mut ui, &st, plus.1, 1.1).contains(&tf(1.3, 0.85, 1.0)));
+        st.video_zoom = 1.3;
+        let quiet = |out: Vec<Command>| !out.iter().any(|c| matches!(c, Command::SetVideoTransform { .. }));
+        assert!(quiet(ui.event(UiEvent::Tick, &st, &d, 1.3)));
+        assert!(ui.event(UiEvent::Tick, &st, &d, 1.5).contains(&tf(1.31, 0.85, 1.0)));
+        assert!(quiet(up(&mut ui, &st, plus.1, 1.52)));
+        assert!(quiet(ui.event(UiEvent::Tick, &st, &d, 2.0)));
+        // The wheel over the board changes the size, over a value that one.
+        let wheel = |ui: &mut PlayerUi, x: f32, y: f32, delta: f32, now: f64| ui.event(UiEvent::Wheel { x, y, delta, mods: m }, &st, &d, now);
+        assert!(wheel(&mut ui, 80.0, 90.0, 1.0, 2.1).contains(&tf(1.35, 0.85, 1.0)));
+        assert!(wheel(&mut ui, val.1.cx(), val.1.cy(), -1.0, 2.2).contains(&tf(1.3, 0.8, 1.0)));
+        // Arrow keys skip what is for the mouse.
+        key(&mut ui, 0x28, 0xE050, &st, &d, 2.3);
+        assert!(key(&mut ui, 0x27, 0xE04D, &st, &d, 2.4).contains(&tf(1.3, 0.9, 1.0)));
+        // A click on the value resets it, the last button resets everything.
+        down(&mut ui, &st, val.1, 2.5);
+        assert!(up(&mut ui, &st, val.1, 2.55).contains(&tf(1.3, 1.0, 1.0)));
+        down(&mut ui, &st, rst.1, 2.6);
+        let out = up(&mut ui, &st, rst.1, 2.65);
+        assert!(out.contains(&tf(1.0, 1.0, 1.0)));
         assert!(out.iter().any(|c| matches!(c, Command::UpdateSettings { settings } if settings.video_fit == "fit")), "{out:?}");
 
-        // Touchpad pinch-to-zoom (fractional delta + ctrl) zooms smoothly without touching volume.
+        // Touchpad pinch (small steps with Ctrl) and Ctrl+wheel on the film.
         let mut st2 = playing();
-        let out = ui.event(UiEvent::Wheel { x: 400.0, y: 200.0, delta: 0.20, mods: Modifiers::CTRL }, &st2, &d, 1.5);
-        assert!(out.contains(&Command::SetVideoTransform { zoom: 1.05, scale_x: 1.0, scale_y: 1.0 }), "{out:?}");
+        let out = ui.event(UiEvent::Wheel { x: 600.0, y: 200.0, delta: 0.20, mods: Modifiers::CTRL }, &st2, &d, 3.5);
+        assert!(out.contains(&tf(1.05, 1.0, 1.0)), "{out:?}");
         assert!(!out.iter().any(|c| matches!(c, Command::SetVolume { .. })));
         st2.video_zoom = 1.05;
-        // Discrete Ctrl+Wheel notch steps by 5%.
-        let out = ui.event(UiEvent::Wheel { x: 400.0, y: 200.0, delta: -1.0, mods: Modifiers::CTRL }, &st2, &d, 1.6);
-        assert!(out.contains(&Command::SetVideoTransform { zoom: 1.0, scale_x: 1.0, scale_y: 1.0 }), "{out:?}");
+        let out = ui.event(UiEvent::Wheel { x: 600.0, y: 200.0, delta: -1.0, mods: Modifiers::CTRL }, &st2, &d, 3.6);
+        assert!(out.contains(&tf(1.0, 1.0, 1.0)), "{out:?}");
     }
 
     #[test]
@@ -3080,13 +3271,19 @@ mod tests {
 
     #[test]
     fn drops_are_classified() {
-        let v = vec![PathBuf::from("C:\\a\\film.MKV")];
-        let s = vec![PathBuf::from("C:\\a\\film.fa.srt")];
-        let bad = vec![PathBuf::from("C:\\a\\notes.txt")];
-        assert_eq!(classify(&v, false), DragKind::Video(v[0].clone()));
-        assert_eq!(classify(&s, true), DragKind::Sub(s[0].clone()));
-        assert_eq!(classify(&s, false), DragKind::Bad);
-        assert_eq!(classify(&bad, true), DragKind::Bad);
+        let f = |n: &str| vec![PathBuf::from(n)];
+        let (v, s, song, bad) = (f("C:\\a\\film.MKV"), f("C:\\a\\film.fa.srt"), f("C:\\a\\song.Mp3"), f("C:\\a\\notes.txt"));
+        let (idle, film, mut music) = (PlayerState::default(), playing(), playing());
+        music.music = true;
+        assert_eq!(classify(&v, &idle), DragKind::Play(v[0].clone()));
+        assert_eq!(classify(&s, &film), DragKind::Sub(s[0].clone()));
+        assert_eq!(classify(&s, &idle), DragKind::Bad);
+        assert_eq!(classify(&bad, &film), DragKind::Bad);
+        // A sound file plays, only with a film it becomes its sound.
+        assert_eq!(classify(&song, &idle), DragKind::Play(song[0].clone()));
+        assert_eq!(classify(&song, &music), DragKind::Play(song[0].clone()));
+        assert_eq!(classify(&song, &film), DragKind::Audio(song[0].clone()));
+        assert_eq!(classify(&[song[0].clone(), v[0].clone()], &music), DragKind::Play(v[0].clone()));
     }
 
     #[test]

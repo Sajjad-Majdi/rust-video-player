@@ -3,7 +3,9 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
-use rust_video_player::{REGISTERED_SUBTITLE_EXTENSIONS, REGISTERED_VIDEO_EXTENSIONS};
+use rust_video_player::{
+    REGISTERED_AUDIO_EXTENSIONS, REGISTERED_SUBTITLE_EXTENSIONS, REGISTERED_VIDEO_EXTENSIONS,
+};
 use windows::core::PCWSTR;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
@@ -14,6 +16,7 @@ use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST
 
 pub const PROG_ID: &str = "RustVideoPlayer.Video";
 pub const SUB_PROG_ID: &str = "RustVideoPlayer.Subtitle";
+pub const MUSIC_PROG_ID: &str = "RustVideoPlayer.Music";
 pub const APP_EXE_NAME: &str = "RustVideoPlayer.exe";
 pub const APP_DISPLAY_NAME: &str = "RPlayer";
 const CAPABILITIES_KEY: &str = r"Software\RPlayer\Capabilities";
@@ -29,9 +32,10 @@ pub fn register() -> Result<(), String> {
 pub fn register_for_exe(exe_path: &Path) -> Result<(), String> {
     let exe_str = exe_path.to_string_lossy();
     let open_cmd = format!("\"{exe_str}\" \"%1\"");
-    // Video files show the main app icon (resource ID 1 / index 0); subtitles use resource ID 2.
+    // Video files show the main app icon (resource ID 1 / index 0); subtitles use ID 2; music uses ID 3.
     let video_icon = format!("\"{exe_str}\",0");
     let sub_icon = format!("\"{exe_str}\",-2");
+    let music_icon = format!("\"{exe_str}\",-3");
 
     // 1. HKCU\Software\Classes\RustVideoPlayer.Video
     let prog_root = format!(r"Software\Classes\{PROG_ID}");
@@ -55,6 +59,17 @@ pub fn register_for_exe(exe_path: &Path) -> Result<(), String> {
     )?;
     set_reg_sz(&format!(r"{sub_root}\shell\open\command"), None, &open_cmd)?;
 
+    // 2b. HKCU\Software\Classes\RustVideoPlayer.Music
+    let music_root = format!(r"Software\Classes\{MUSIC_PROG_ID}");
+    set_reg_sz(&music_root, None, "RPlayer Music")?;
+    set_reg_sz(&format!(r"{music_root}\DefaultIcon"), None, &music_icon)?;
+    set_reg_sz(
+        &format!(r"{music_root}\shell\open"),
+        Some("FriendlyAppName"),
+        APP_DISPLAY_NAME,
+    )?;
+    set_reg_sz(&format!(r"{music_root}\shell\open\command"), None, &open_cmd)?;
+
     // 3. Per-extension OpenWithProgids (never changes the user's default app).
     for ext in REGISTERED_VIDEO_EXTENSIONS {
         let key = format!(r"Software\Classes\{ext}\OpenWithProgids");
@@ -63,6 +78,10 @@ pub fn register_for_exe(exe_path: &Path) -> Result<(), String> {
     for ext in REGISTERED_SUBTITLE_EXTENSIONS {
         let key = format!(r"Software\Classes\{ext}\OpenWithProgids");
         set_reg_sz(&key, Some(SUB_PROG_ID), "")?;
+    }
+    for ext in REGISTERED_AUDIO_EXTENSIONS {
+        let key = format!(r"Software\Classes\{ext}\OpenWithProgids");
+        set_reg_sz(&key, Some(MUSIC_PROG_ID), "")?;
     }
 
     // 4. HKCU\Software\Classes\Applications\RustVideoPlayer.exe
@@ -75,16 +94,17 @@ pub fn register_for_exe(exe_path: &Path) -> Result<(), String> {
     for ext in REGISTERED_VIDEO_EXTENSIONS
         .iter()
         .chain(REGISTERED_SUBTITLE_EXTENSIONS.iter())
+        .chain(REGISTERED_AUDIO_EXTENSIONS.iter())
     {
         set_reg_sz(&supported, Some(ext), "")?;
     }
 
-    // 5. Default Apps Capabilities so Windows Settings > Default apps lists video & subtitle types for RPlayer.
+    // 5. Default Apps Capabilities so Windows Settings > Default apps lists video, music & subtitle types for RPlayer.
     set_reg_sz(CAPABILITIES_KEY, Some("ApplicationName"), APP_DISPLAY_NAME)?;
     set_reg_sz(
         CAPABILITIES_KEY,
         Some("ApplicationDescription"),
-        "Lightweight video player for Windows",
+        "Light video and music player for Windows",
     )?;
     let assoc_key = format!(r"{CAPABILITIES_KEY}\FileAssociations");
     for ext in REGISTERED_VIDEO_EXTENSIONS {
@@ -92,6 +112,9 @@ pub fn register_for_exe(exe_path: &Path) -> Result<(), String> {
     }
     for ext in REGISTERED_SUBTITLE_EXTENSIONS {
         set_reg_sz(&assoc_key, Some(ext), SUB_PROG_ID)?;
+    }
+    for ext in REGISTERED_AUDIO_EXTENSIONS {
+        set_reg_sz(&assoc_key, Some(ext), MUSIC_PROG_ID)?;
     }
     set_reg_sz(
         r"Software\RegisteredApplications",
@@ -111,6 +134,9 @@ pub fn unregister() -> Result<(), String> {
     let sub_root = format!(r"Software\Classes\{SUB_PROG_ID}");
     delete_tree_ignore_missing(&sub_root);
 
+    let music_root = format!(r"Software\Classes\{MUSIC_PROG_ID}");
+    delete_tree_ignore_missing(&music_root);
+
     let app_root = format!(r"Software\Classes\Applications\{APP_EXE_NAME}");
     delete_tree_ignore_missing(&app_root);
 
@@ -121,6 +147,10 @@ pub fn unregister() -> Result<(), String> {
     for ext in REGISTERED_SUBTITLE_EXTENSIONS {
         let key = format!(r"Software\Classes\{ext}\OpenWithProgids");
         delete_value_ignore_missing(&key, SUB_PROG_ID);
+    }
+    for ext in REGISTERED_AUDIO_EXTENSIONS {
+        let key = format!(r"Software\Classes\{ext}\OpenWithProgids");
+        delete_value_ignore_missing(&key, MUSIC_PROG_ID);
     }
 
     delete_value_ignore_missing(r"Software\RegisteredApplications", APP_DISPLAY_NAME);

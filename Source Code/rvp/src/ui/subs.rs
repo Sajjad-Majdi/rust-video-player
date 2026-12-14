@@ -116,7 +116,8 @@ impl S {
         }
         let media = st.has_media();
         let mut want = [String::new(), String::new()];
-        if media {
+        // In music the line is part of the stage.
+        if media && !st.music {
             want = data.sub_text.clone();
             // A line that belongs to the top goes there when the place is free.
             if want[1].is_empty() && want[0].contains("\\an8") {

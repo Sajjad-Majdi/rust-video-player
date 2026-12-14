@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::core::command::SubSlot;
+use crate::core::music::PlayMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoSize {
@@ -91,6 +92,12 @@ pub struct PlayerState {
     /// Per-session vertical height multiplier (`0.5..=2.0`, `1.0` = 100%).
     #[serde(default = "default_video_scale")]
     pub video_scale_y: f64,
+    /// The open file is a sound file: the music view shows instead of a picture.
+    #[serde(default)]
+    pub music: bool,
+    /// What plays after a song.
+    #[serde(default)]
+    pub play_mode: PlayMode,
 }
 
 fn default_video_scale() -> f64 {
@@ -129,6 +136,8 @@ impl Default for PlayerState {
             video_zoom: 1.0,
             video_scale_x: 1.0,
             video_scale_y: 1.0,
+            music: false,
+            play_mode: PlayMode::default(),
         }
     }
 }

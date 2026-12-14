@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::paths::{is_video_path, normalize_path_key, write_atomic};
+use crate::core::paths::{is_audio_path, is_video_path, normalize_path_key, write_atomic};
 
 pub const PLAYLIST_ORDER_VERSION: u32 = 1;
 pub const PLAYLIST_ORDER_FILE_NAME: &str = "playlist_orders.json";
@@ -80,30 +80,78 @@ fn file_name_str(path: &Path) -> &str {
         .unwrap_or_default()
 }
 
-/// Ordered list of playable video files in the active folder.
+fn file_stem_lower(path: &Path) -> String {
+    path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// Sound formats that come with films, hardly ever as songs.
+fn is_film_sound(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["mka", "ac3", "eac3", "dts"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Media kind of a folder playlist: video files and music files never mix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaylistKind {
+    #[default]
+    Video,
+    Music,
+}
+
+impl PlaylistKind {
+    pub fn for_path(path: &Path) -> Self {
+        if is_audio_path(path) {
+            Self::Music
+        } else {
+            Self::Video
+        }
+    }
+
+    pub fn matches(self, path: &Path) -> bool {
+        match self {
+            Self::Video => is_video_path(path),
+            Self::Music => is_audio_path(path),
+        }
+    }
+
+    pub fn is_music(self) -> bool {
+        self == Self::Music
+    }
+}
+
+/// Ordered list of playable files (either videos or songs) in the active folder.
 #[derive(Debug, Clone, Default)]
 pub struct FolderPlaylist {
     items: Vec<PathBuf>,
     current_index: Option<usize>,
     /// True once built from a real folder scan (false for a single-file placeholder before scan).
     scanned: bool,
+    kind: PlaylistKind,
 }
 
 impl FolderPlaylist {
-    /// Scan playable video siblings of `opened_file` from disk.
+    /// Scan playable siblings of `opened_file` from disk (only videos for video, only audio for music).
     pub fn scan_folder_entries(opened_file: &Path) -> Vec<PathBuf> {
+        let kind = PlaylistKind::for_path(opened_file);
         let mut entries = Vec::new();
+        let mut films = Vec::new();
         if let Some(parent) = opened_file.parent() {
             if let Ok(rd) = fs::read_dir(parent) {
                 for entry in rd.flatten() {
                     let path = entry.path();
-                    if is_video_path(&path)
+                    if kind.matches(&path)
                         && entry.file_type().map(|ft| ft.is_file()).unwrap_or(false)
                     {
                         entries.push(path);
+                    } else if kind.is_music() && is_video_path(&path) {
+                        films.push(file_stem_lower(&path));
                     }
                 }
             }
+        }
+        // `Film.fa.mka` beside `Film.mkv` is a sound track, not a song of the folder.
+        if !films.is_empty() {
+            entries.retain(|p| p == opened_file || !is_film_sound(p) || !films.iter().any(|f| file_stem_lower(p).starts_with(f.as_str())));
         }
         entries
     }
@@ -116,15 +164,18 @@ impl FolderPlaylist {
 
     /// Single-file placeholder used while waiting for the first folder scan of a new directory.
     pub fn from_placeholder(current: PathBuf) -> Self {
+        let kind = PlaylistKind::for_path(&current);
         Self {
             items: vec![current],
             current_index: Some(0),
             scanned: false,
+            kind,
         }
     }
 
     /// Pure constructor for tests or pre-scanned folder entries.
     pub fn from_entries(entries: Vec<PathBuf>, current: &Path) -> Self {
+        let kind = PlaylistKind::for_path(current);
         let items = normalize_and_sort_entries(entries, current);
         let target_key = normalize_path_key(current);
         let current_index = items
@@ -135,7 +186,16 @@ impl FolderPlaylist {
             items,
             current_index,
             scanned: true,
+            kind,
         }
+    }
+
+    pub fn kind(&self) -> PlaylistKind {
+        self.kind
+    }
+
+    pub fn is_music(&self) -> bool {
+        self.kind.is_music()
     }
 
     pub fn is_scanned(&self) -> bool {
@@ -149,6 +209,9 @@ impl FolderPlaylist {
     }
 
     pub fn same_folder(&self, path: &Path) -> bool {
+        if self.kind != PlaylistKind::for_path(path) {
+            return false;
+        }
         let Some(cur_dir) = self.folder() else {
             return false;
         };
@@ -210,6 +273,7 @@ impl FolderPlaylist {
         current: &Path,
         saved_order: Option<&[String]>,
     ) {
+        let kind = PlaylistKind::for_path(current);
         let natural = normalize_and_sort_entries(scanned, current);
         let merged = if self.scanned && self.same_folder(current) {
             merge_keeping_existing(&self.items, natural)
@@ -224,6 +288,7 @@ impl FolderPlaylist {
             .iter()
             .position(|p| normalize_path_key(p) == target_key);
         self.items = merged;
+        self.kind = kind;
         self.scanned = true;
     }
 
@@ -355,6 +420,9 @@ fn apply_saved_name_order(saved_names: &[String], natural: Vec<PathBuf>) -> Vec<
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderOrderEntry {
     pub folder_key: String,
+    /// Separate saved order for music vs video in the same folder; old files default to `false` (video).
+    #[serde(default)]
+    pub music: bool,
     pub files: Vec<String>,
     #[serde(default)]
     pub updated_at: u64,
@@ -403,15 +471,28 @@ impl PlaylistOrderStore {
     }
 
     pub fn get_order(&self, folder: &Path) -> Option<&[String]> {
+        self.get_order_for(folder, false)
+    }
+
+    pub fn get_order_for(&self, folder: &Path, music: bool) -> Option<&[String]> {
         let key = normalize_path_key(folder);
         self.entries
             .iter()
-            .find(|e| e.folder_key == key)
+            .find(|e| e.folder_key == key && e.music == music)
             .map(|e| e.files.as_slice())
     }
 
     pub fn save_order(&mut self, folder: &Path, files: Vec<String>) -> io::Result<()> {
-        self.save_order_at(folder, files, unix_now_secs())
+        self.save_order_for_at(folder, false, files, unix_now_secs())
+    }
+
+    pub fn save_order_for(
+        &mut self,
+        folder: &Path,
+        music: bool,
+        files: Vec<String>,
+    ) -> io::Result<()> {
+        self.save_order_for_at(folder, music, files, unix_now_secs())
     }
 
     pub fn save_order_at(
@@ -420,13 +501,25 @@ impl PlaylistOrderStore {
         files: Vec<String>,
         now: u64,
     ) -> io::Result<()> {
+        self.save_order_for_at(folder, false, files, now)
+    }
+
+    pub fn save_order_for_at(
+        &mut self,
+        folder: &Path,
+        music: bool,
+        files: Vec<String>,
+        now: u64,
+    ) -> io::Result<()> {
         let key = normalize_path_key(folder);
         if key.is_empty() || files.is_empty() {
             return Ok(());
         }
-        self.entries.retain(|e| e.folder_key != key);
+        self.entries
+            .retain(|e| !(e.folder_key == key && e.music == music));
         self.entries.push(FolderOrderEntry {
             folder_key: key,
+            music,
             files,
             updated_at: now,
         });
@@ -435,9 +528,14 @@ impl PlaylistOrderStore {
     }
 
     pub fn forget_folder(&mut self, folder: &Path) -> io::Result<bool> {
+        self.forget_folder_for(folder, false)
+    }
+
+    pub fn forget_folder_for(&mut self, folder: &Path, music: bool) -> io::Result<bool> {
         let key = normalize_path_key(folder);
         let before = self.entries.len();
-        self.entries.retain(|e| e.folder_key != key);
+        self.entries
+            .retain(|e| !(e.folder_key == key && e.music == music));
         if self.entries.len() != before {
             self.write_disk()?;
             Ok(true)
@@ -447,13 +545,24 @@ impl PlaylistOrderStore {
     }
 
     pub fn set_order_in_memory(&mut self, folder: &Path, files: Vec<String>) -> Option<Vec<u8>> {
+        self.set_order_for_in_memory(folder, false, files)
+    }
+
+    pub fn set_order_for_in_memory(
+        &mut self,
+        folder: &Path,
+        music: bool,
+        files: Vec<String>,
+    ) -> Option<Vec<u8>> {
         let key = normalize_path_key(folder);
         if key.is_empty() || files.is_empty() {
             return None;
         }
-        self.entries.retain(|e| e.folder_key != key);
+        self.entries
+            .retain(|e| !(e.folder_key == key && e.music == music));
         self.entries.push(FolderOrderEntry {
             folder_key: key,
+            music,
             files,
             updated_at: unix_now_secs(),
         });
@@ -462,9 +571,14 @@ impl PlaylistOrderStore {
     }
 
     pub fn forget_folder_in_memory(&mut self, folder: &Path) -> Option<Vec<u8>> {
+        self.forget_folder_for_in_memory(folder, false)
+    }
+
+    pub fn forget_folder_for_in_memory(&mut self, folder: &Path, music: bool) -> Option<Vec<u8>> {
         let key = normalize_path_key(folder);
         let before = self.entries.len();
-        self.entries.retain(|e| e.folder_key != key);
+        self.entries
+            .retain(|e| !(e.folder_key == key && e.music == music));
         if self.entries.len() != before {
             self.serialize_bytes().ok()
         } else {
@@ -700,6 +814,29 @@ mod tests {
         let reloaded2 = PlaylistOrderStore::load_from_dir(&dir);
         assert!(reloaded2.get_order(&dir.join("f54")).is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn songs_and_films_of_a_folder_stay_apart() {
+        let dir = std::env::temp_dir().join(format!("rvp-mixed-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for n in ["Film.mkv", "Film.fa.mka", "Other.mka", "Clip.mp4", "Clip.mp3", "b.mp3"] {
+            fs::write(dir.join(n), b"x").unwrap();
+        }
+        let names = |open: &str| {
+            let mut v: Vec<_> = FolderPlaylist::scan_folder_entries(&dir.join(open)).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(names("b.mp3"), ["Clip.mp3", "Other.mka", "b.mp3"]);
+        assert_eq!(names("Film.mkv"), ["Clip.mp4", "Film.mkv"]);
+        assert_eq!(names("Film.fa.mka").len(), 4);
+        let mut store = PlaylistOrderStore::load_from_dir(&dir);
+        store.save_order_for(&dir, true, vec!["b.mp3".into()]).unwrap();
+        store.save_order_for(&dir, false, vec!["Film.mkv".into()]).unwrap();
+        assert_eq!(store.get_order_for(&dir, true).unwrap(), ["b.mp3"]);
+        assert_eq!(store.get_order_for(&dir, false).unwrap(), ["Film.mkv"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

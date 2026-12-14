@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::music::PlayMode;
 use crate::core::settings::Settings;
 
 pub const MIN_VOLUME: f64 = 0.0;
@@ -145,6 +146,8 @@ pub enum Command {
     ChangeFolder,
     /// Live picture zoom and independent horizontal/vertical scale multipliers (`0.5..=2.0`, `1.0` = 100%).
     SetVideoTransform { zoom: f64, scale_x: f64, scale_y: f64 },
+    /// What plays after a song (music only, remembered).
+    SetPlayMode { mode: PlayMode },
 }
 
 /// Place of a subtitle on the picture.
