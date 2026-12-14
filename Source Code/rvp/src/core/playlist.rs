@@ -80,6 +80,10 @@ fn file_name_str(path: &Path) -> &str {
         .unwrap_or_default()
 }
 
+fn by_name(a: &PathBuf, b: &PathBuf) -> Ordering {
+    natural_cmp_ci(file_name_str(a), file_name_str(b)).then_with(|| a.as_os_str().cmp(b.as_os_str()))
+}
+
 fn file_stem_lower(path: &Path) -> String {
     path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
@@ -249,13 +253,15 @@ impl FolderPlaylist {
         true
     }
 
+    /// True when the order differs from the one by name.
+    pub fn is_moved(&self) -> bool {
+        self.items.windows(2).any(|w| by_name(&w[0], &w[1]).is_gt())
+    }
+
     /// Restore natural filename sort order while keeping `current_index` on the same item.
     pub fn sort_natural(&mut self) {
         let cur_key = self.current().map(normalize_path_key);
-        self.items.sort_by(|a, b| {
-            natural_cmp_ci(file_name_str(a), file_name_str(b))
-                .then_with(|| a.as_os_str().cmp(b.as_os_str()))
-        });
+        self.items.sort_by(|a, b| by_name(a, b));
         if let Some(key) = cur_key {
             self.current_index = self
                 .items
@@ -829,6 +835,10 @@ mod tests {
             v.sort();
             v
         };
+        let mut list = FolderPlaylist::from_folder_scan(&dir.join("b.mp3"));
+        assert!(!list.is_moved() && list.move_item(0, 2) && list.is_moved());
+        list.sort_natural();
+        assert!(!list.is_moved());
         assert_eq!(names("b.mp3"), ["Clip.mp3", "Other.mka", "b.mp3"]);
         assert_eq!(names("Film.mkv"), ["Clip.mp4", "Film.mkv"]);
         assert_eq!(names("Film.fa.mka").len(), 4);

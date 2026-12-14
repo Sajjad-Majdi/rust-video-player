@@ -1089,6 +1089,7 @@ impl App {
         self.state.error = None;
         self.state.playlist_index = None;
         self.state.playlist_count = 0;
+        self.state.playlist_moved = false;
         self.state.has_prev = false;
         self.state.has_next = false;
         self.state.music = false;
@@ -1211,6 +1212,7 @@ impl App {
     fn sync_playlist_state(&mut self) {
         self.state.playlist_index = self.playlist.current_index();
         self.state.playlist_count = self.playlist.len();
+        self.state.playlist_moved = self.playlist.is_moved();
         if self.state.music {
             let items = self.playlist.items();
             let cur = self.playlist.current_index();

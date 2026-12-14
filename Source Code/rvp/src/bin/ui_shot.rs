@@ -306,6 +306,7 @@ impl World {
             .to_vec();
         self.st.playlist_index = Some(1);
         self.st.playlist_count = self.playlist.len();
+        self.st.playlist_moved = true;
         self.st.has_next = true;
         self.st.has_prev = true;
     }

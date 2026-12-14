@@ -258,19 +258,28 @@ impl S {
         self.close_x(p, c, Id::DrawerClose, xr);
         rows.push((Id::DrawerClose, xr));
         let mut sort_w = 0.0;
-        if n > 1 {
+        // Only after rows were moved by hand: otherwise it has nothing to do.
+        let moved = n > 1 && st.playlist_moved;
+        let t = tw(&mut self.sel, Id::ListSort, if moved { 1.0 } else { 0.0 });
+        t.out(if moved { 1.0 } else { 0.0 }, c.now, 0.22);
+        let k = t.get(c);
+        if k > 0.01 {
             let label = "Sort by name";
             let w = p.measure(label, 12.5, W_SEMI) + 20.0;
-            sort_w = w + 8.0;
+            sort_w = (w + 8.0) * k;
             // Beside the switch, without it up beside the title.
             let (x0, y0) = (xr.x - 8.0 - w, py + 15.0);
             let r = R::new(x0 + (px + pw - 12.0 - w - x0) * video, y0 + (py + 105.0 - y0) * video, w, 30.0);
             let (hv, pr) = self.hp(Id::ListSort, c);
-            p.push_scale(1.0 - 0.05 * pr, r.cx(), r.cy());
+            p.push_alpha(k);
+            p.push_scale((0.9 + 0.1 * k) * (1.0 - 0.05 * pr), r.cx(), r.cy());
             p.fill_rr(r.x, r.y, r.w, r.h, 9.0, pal.t1.with_a(0.05 + 0.06 * hv));
             p.text_c(label, r.cx(), r.cy(), 12.5, W_SEMI, pal.t2.mix(pal.t1, hv), r.w);
             p.pop();
-            rows.push((Id::ListSort, r));
+            p.pop_alpha();
+            if moved {
+                rows.push((Id::ListSort, r));
+            }
         }
         // Folder of the list; a click opens the file explorer there.
         let fr = R::new(px + 12.0, py + 56.0, pw - 24.0, 40.0);

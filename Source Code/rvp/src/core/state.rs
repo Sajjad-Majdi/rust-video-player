@@ -73,6 +73,9 @@ pub struct PlayerState {
     pub error: Option<String>,
     pub playlist_index: Option<usize>,
     pub playlist_count: usize,
+    /// The list was put in an own order by hand (not by name).
+    #[serde(default)]
+    pub playlist_moved: bool,
     pub has_prev: bool,
     pub has_next: bool,
     pub sub_margin_px: u32,
@@ -127,6 +130,7 @@ impl Default for PlayerState {
             error: None,
             playlist_index: None,
             playlist_count: 0,
+            playlist_moved: false,
             has_prev: false,
             has_next: false,
             sub_margin_px: 0,
