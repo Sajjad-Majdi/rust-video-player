@@ -10,9 +10,10 @@ use rust_video_player::core::settings::{parse_color, MAX_SUBTITLE_DISTANCE};
 /// Text colours, and backgrounds (0 = none).
 pub const COLORS: [&str; 6] = ["#FFFFFF", "#FFE45C", "#FFEFD2", "#8FE6FF", "#A9F0A2", "#FFB6D2"];
 pub const BACKS: [&str; 6] = ["", "#000000", "#3A4150", "#14264F", "#4A1630", "#FFFFFF"];
-/// Sliders: opacity of the background, distance to the edge.
+/// Sliders: opacity of the background, distance to the edge, default app volume.
 pub const SL_OPACITY: u8 = 0;
 pub const SL_DISTANCE: u8 = 1;
+pub const SL_DEFAULT_VOL: u8 = 2;
 /// How long an example stays on the picture after a change in the settings.
 const SAMPLE_S: f64 = 2.5;
 const SAMPLE: [&str; 2] = ["نمونه‌ی زیرنویس", "Subtitle example"];
@@ -257,10 +258,15 @@ impl S {
         }
         let x = x0 + (x1 - x0) * vt.get(c);
         let th = 4.0 + 1.5 * g;
+        let fill = if i == SL_DEFAULT_VOL && data.settings.volume > 100.5 { pal.boost } else { pal.accent };
         p.fill_rr(x0, cy - th * 0.5, x1 - x0, th, th * 0.5, pal.t1.with_a(0.16));
-        p.fill_rr(x0, cy - th * 0.5, x - x0, th, th * 0.5, pal.accent);
+        if i == SL_DEFAULT_VOL {
+            let mid = x0 + (x1 - x0) * 0.5;
+            p.fill_rr(mid - 0.75, cy - 5.0, 1.5, 10.0, 0.75, pal.t1.with_a(0.28));
+        }
+        p.fill_rr(x0, cy - th * 0.5, x - x0, th, th * 0.5, fill);
         p.fill_circle(x, cy + 0.8, 7.0 + 1.5 * g, C::hex(0x000000).with_a(0.16));
-        p.fill_circle(x, cy, 7.0 + 1.5 * g, pal.accent);
+        p.fill_circle(x, cy, 7.0 + 1.5 * g, fill);
         p.fill_circle(x, cy, 2.8 + 0.8 * g, WHITE.with_a(0.92));
         if live {
             self.slider_geom[i as usize] = (x0, x1);
@@ -278,17 +284,29 @@ impl S {
 
     /// One step with the arrow keys.
     pub(super) fn step_slider(&mut self, i: u8, dir: f32, data: &UiData, now: f64, out: &mut Vec<Command>) {
-        let step = if i == SL_OPACITY { 5.0 / 90.0 } else { 0.5 / MAX_SUBTITLE_DISTANCE };
+        let step = match i {
+            SL_OPACITY => 5.0 / 90.0,
+            SL_DEFAULT_VOL => 5.0 / 200.0,
+            _ => 0.5 / MAX_SUBTITLE_DISTANCE,
+        };
         self.set_slider(i, (slider_value(i, data.settings).0 + dir * step).clamp(0.0, 1.0), data, now, out);
     }
 
     fn set_slider(&mut self, i: u8, f: f32, data: &UiData, now: f64, out: &mut Vec<Command>) {
-        self.show_sub_sample(now);
+        if i != SL_DEFAULT_VOL {
+            self.show_sub_sample(now);
+        }
         let mut s = data.settings.clone();
-        if i == SL_OPACITY {
-            s.subtitle_back_opacity = 10 + ((f * 18.0).round() as u32) * 5;
-        } else {
-            s.subtitle_distance = (f * MAX_SUBTITLE_DISTANCE * 2.0).round() / 2.0;
+        match i {
+            SL_OPACITY => s.subtitle_back_opacity = 10 + ((f * 18.0).round() as u32) * 5,
+            SL_DEFAULT_VOL => {
+                let mut v = ((f * 40.0).round() * 5.0).clamp(0.0, 200.0) as f64;
+                if (v - 100.0).abs() <= 5.0 && self.slider_drag == Some(SL_DEFAULT_VOL) {
+                    v = 100.0;
+                }
+                s.volume = v;
+            }
+            _ => s.subtitle_distance = (f * MAX_SUBTITLE_DISTANCE * 2.0).round() / 2.0,
         }
         if s != *data.settings {
             out.push(Command::UpdateSettings { settings: s });
@@ -298,11 +316,13 @@ impl S {
 
 /// Place on the track (0..1) and the text beside it.
 fn slider_value(i: u8, s: &Settings) -> (f32, String) {
-    if i == SL_OPACITY {
-        ((s.subtitle_back_opacity as f32 - 10.0) / 90.0, format!("{} %", s.subtitle_back_opacity))
-    } else {
-        let d = s.subtitle_distance;
-        (d / MAX_SUBTITLE_DISTANCE, if d.fract() == 0.0 { format!("{d:.0} %") } else { format!("{d:.1} %") })
+    match i {
+        SL_OPACITY => ((s.subtitle_back_opacity as f32 - 10.0) / 90.0, format!("{} %", s.subtitle_back_opacity)),
+        SL_DEFAULT_VOL => ((s.volume as f32 / 200.0).clamp(0.0, 1.0), format!("{} %", s.volume.round() as u32)),
+        _ => {
+            let d = s.subtitle_distance;
+            (d / MAX_SUBTITLE_DISTANCE, if d.fract() == 0.0 { format!("{d:.0} %") } else { format!("{d:.1} %") })
+        }
     }
 }
 

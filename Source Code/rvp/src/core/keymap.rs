@@ -462,6 +462,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             row("Play / pause", &["Click"], &[]),
             row("Full screen", &["Double-click"], &[]),
             row("Volume", &["Wheel"], &[]),
+            row("Zoom in / out", &["Pinch", "Ctrl+Wheel"], &[]),
             row("Back / forward 5 s", &["Wheel on seek bar"], &[]),
             row("Move the window", &["Drag"], &[]),
             row("File menu", &["Right-click"], &[]),

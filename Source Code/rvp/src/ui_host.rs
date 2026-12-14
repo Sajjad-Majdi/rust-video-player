@@ -62,6 +62,7 @@ pub struct UiHost {
     _dcomp_visual: IDCompositionVisual,
     frame_wait_handle: HANDLE,
     has_frame_token: bool,
+    need_dcomp_commit: bool,
     width_px: u32,
     height_px: u32,
     dpi: f32,
@@ -137,6 +138,7 @@ impl UiHost {
             _dcomp_visual: dcomp_visual,
             frame_wait_handle,
             has_frame_token: false,
+            need_dcomp_commit: false,
             width_px: w,
             height_px: h,
             dpi,
@@ -227,7 +229,9 @@ impl UiHost {
         self.height_px = h;
         self.dpi = dpi;
         self.bind_backbuffer()?;
-        let _ = unsafe { self.dcomp_device.Commit() };
+        // Defer DirectComposition Commit until after the next Present so DWM never composes an
+        // unpainted backbuffer and only one DWM commit runs per resize frame.
+        self.need_dcomp_commit = true;
         Ok(())
     }
 
@@ -281,6 +285,10 @@ impl UiHost {
         unsafe {
             let sync = if vsync { 1 } else { 0 };
             self.swap_chain.Present(sync, DXGI_PRESENT(0)).ok()?;
+            if self.need_dcomp_commit {
+                self.need_dcomp_commit = false;
+                let _ = self.dcomp_device.Commit();
+            }
         }
 
         Ok(result)

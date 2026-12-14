@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use rust_video_player::core::keymap::{key_from_win32, seek_percent_command, KeyAction, KeyCode, Modifiers, UiAction};
-use rust_video_player::{clamp_speed, clamp_volume, is_audio_path, is_subtitle_path, is_video_path, Command, PlayerState, SeekMode, Settings, SubSlot, SubtitleTrack};
+use rust_video_player::{clamp_speed, clamp_video_scale, clamp_volume, is_audio_path, is_subtitle_path, is_video_path, Command, PlayerState, SeekMode, Settings, SubSlot, SubtitleTrack};
 
 use crate::ui_api::{HitZone, MouseButton, PaintCx, PaintResult, RecentItem, Ui, UiData, UiEvent};
 
@@ -30,6 +30,34 @@ use theme::{lerp_pal, palette, Pal};
 
 #[allow(unused_imports)]
 pub use theme::stage_rgb;
+
+/// Piecewise-linear map from scale factor (`0.5..=2.0`) to slider fraction (`0.0..=1.0`),
+/// placing neutral `1.0` (100%) at the exact center (`0.5`).
+pub(super) fn scale_to_frac(scale: f64) -> f32 {
+    let s = clamp_video_scale(scale);
+    if s <= 1.0 {
+        ((s - 0.5) as f32).clamp(0.0, 0.5)
+    } else {
+        (0.5 + (s - 1.0) as f32 * 0.5).clamp(0.5, 1.0)
+    }
+}
+
+/// Inverse of `scale_to_frac`: maps `0.0 -> 0.5`, `0.5 -> 1.0`, `1.0 -> 2.0`,
+/// with an optional magnetic snap around `1.0` (`±3%`).
+pub(super) fn frac_to_scale(f: f32, snap: bool) -> f64 {
+    let f = f.clamp(0.0, 1.0) as f64;
+    let raw = if f <= 0.5 {
+        0.5 + f
+    } else {
+        1.0 + (f - 0.5) * 2.0
+    };
+    let v = clamp_video_scale(raw);
+    if snap && (v - 1.0).abs() <= 0.03 {
+        1.0
+    } else {
+        v
+    }
+}
 
 // ---------------------------------------------------------------- geometry & ids
 
@@ -134,6 +162,10 @@ pub enum Id {
     SubRetry,
     SubSync,
     SubSwap,
+    /// Picture size zoom / width / height sliders, single-axis reset value pill, and reset-all pill.
+    FitSlider(u8),
+    FitVal(u8),
+    FitReset,
     // overlays
     SugAdd,
     SugClose,
@@ -225,6 +257,9 @@ impl Id {
                 | Id::SubRetry
                 | Id::SubSync
                 | Id::SubSwap
+                | Id::FitSlider(_)
+                | Id::FitVal(_)
+                | Id::FitReset
         )
     }
     fn is_sheet(self) -> bool {
@@ -396,6 +431,7 @@ pub(crate) struct S {
     pub press_video: Option<(f32, f32)>,
     pub pending_click: Option<f64>,
     pub wheel_acc: f32,
+    pub zoom_acc: f32,
 
     // focus (keyboard)
     pub focus: Option<Id>,
@@ -423,6 +459,7 @@ pub(crate) struct S {
     pub sub_tw: Tween,
     /// Fill, stretch, original weights (0..1) for the bar icon morph.
     pub fit_tw: [Tween; 3],
+    pub fit_custom_tw: Tween,
     pub sub_sent: u32,
     pub sheet_shift: Tween,
 
@@ -499,7 +536,10 @@ pub(crate) struct S {
     pub scroll_drag: Option<(f32, f32)>,
     pub slider_drag: Option<u8>,
     /// Left and right end of the tracks.
-    pub slider_geom: [(f32, f32); 2],
+    pub slider_geom: [(f32, f32); 3],
+    /// Picture-size popup sliders: 0 zoom, 1 width, 2 height.
+    pub fit_drag: Option<u8>,
+    pub fit_geom: [(f32, f32); 3],
     /// Subtitles on the picture: bottom, top.
     pub sub_view: [subs::SubView; 2],
     /// Until then an example shows the look that was just chosen.
@@ -591,6 +631,7 @@ impl S {
             press_video: None,
             pending_click: None,
             wheel_acc: 0.0,
+            zoom_acc: 0.0,
             focus: None,
             focus_vis: false,
             focus_r: [Tween::new(0.0); 4],
@@ -611,6 +652,7 @@ impl S {
             last_act: 0.0,
             sub_tw: Tween::new(0.0),
             fit_tw: [Tween::new(0.0), Tween::new(0.0), Tween::new(0.0)],
+            fit_custom_tw: Tween::new(0.0),
             sub_sent: u32::MAX,
             sheet_shift: Tween::new(0.0),
             theme_cur: String::new(),
@@ -673,6 +715,8 @@ impl S {
             scroll_drag: None,
             slider_drag: None,
             slider_geom: Default::default(),
+            fit_drag: None,
+            fit_geom: Default::default(),
             sub_view: Default::default(),
             sub_sample: 0.0,
             chip_sel: Tween::new(0.0),
@@ -974,6 +1018,12 @@ impl S {
         self.pin_tw.to(if st.always_on_top { 1.0 } else { 0.0 }, now, 0.35, Ease::Spring);
         self.sub_on_tw.out(if st.subtitle_tracks.iter().any(|t| t.selected || t.selected_top) { 1.0 } else { 0.0 }, now, 0.25);
         let fit_mode = panels::fit_index(data.settings);
+        let fit_custom = fit_mode != 0 || st.has_custom_video_scale();
+        if st.has_media() {
+            self.fit_custom_tw.out(if fit_custom { 1.0 } else { 0.0 }, now, 0.22);
+        } else {
+            self.fit_custom_tw.snap(if fit_custom { 1.0 } else { 0.0 });
+        }
         for (i, t) in self.fit_tw.iter_mut().enumerate() {
             let to = if fit_mode == i + 1 { 1.0 } else { 0.0 };
             if st.has_media() {
@@ -1007,6 +1057,7 @@ impl S {
             || self.drawer_open()
             || self.seek_drag
             || self.vol_drag
+            || self.fit_drag.is_some()
             || self.drag.is_some()
             || self.press_video.is_some()
             || (self.pointer_in && self.hover.is_chrome());
@@ -1150,6 +1201,7 @@ impl S {
     /// Closes whatever floats over the film: a popup or the update card.
     pub fn close_popup(&mut self, now: f64) {
         self.pl_drag = None;
+        self.fit_drag = None;
         self.upd_open = false;
         if let Some(mut p) = self.pop.take() {
             p.closing = true;
@@ -1314,6 +1366,21 @@ impl S {
             }
             Id::Row(..) | Id::DelayMinus | Id::DelayPlus | Id::DelayReset | Id::MoreBack => {
                 self.activate_row(id, st, data, now, out)
+            }
+            Id::FitReset => {
+                if panels::fit_index(data.settings) != 0 {
+                    self.update_settings(data, |s| s.video_fit = "fit".into(), out);
+                }
+                if st.has_custom_video_scale() {
+                    out.push(Command::SetVideoTransform {
+                        zoom: 1.0,
+                        scale_x: 1.0,
+                        scale_y: 1.0,
+                    });
+                }
+            }
+            Id::FitVal(i) => {
+                self.set_fit_axis(i, 1.0, st, out);
             }
             Id::ResumeStart => {
                 out.push(Command::SeekAbs {
@@ -1486,6 +1553,45 @@ impl S {
         }
     }
 
+    fn fit_slide_to(&mut self, i: u8, x: f32, st: &PlayerState, out: &mut Vec<Command>) {
+        let (x0, x1) = self.fit_geom[(i as usize).min(2)];
+        if x1 > x0 {
+            let f = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+            let v = frac_to_scale(f, true);
+            self.set_fit_axis(i, v, st, out);
+        }
+    }
+
+    fn step_fit_axis(&mut self, i: u8, delta: f64, st: &PlayerState, out: &mut Vec<Command>) {
+        let cur = match i {
+            0 => st.video_zoom,
+            1 => st.video_scale_x,
+            _ => st.video_scale_y,
+        };
+        let next = clamp_video_scale(((cur + delta) * 20.0).round() / 20.0);
+        self.set_fit_axis(i, next, st, out);
+    }
+
+    fn set_fit_axis(&mut self, i: u8, val: f64, st: &PlayerState, out: &mut Vec<Command>) {
+        let v = clamp_video_scale(val);
+        let (mut z, mut sx, mut sy) = (st.video_zoom, st.video_scale_x, st.video_scale_y);
+        match i {
+            0 => z = v,
+            1 => sx = v,
+            _ => sy = v,
+        }
+        if (z - st.video_zoom).abs() >= 0.005
+            || (sx - st.video_scale_x).abs() >= 0.005
+            || (sy - st.video_scale_y).abs() >= 0.005
+        {
+            out.push(Command::SetVideoTransform {
+                zoom: z,
+                scale_x: sx,
+                scale_y: sy,
+            });
+        }
+    }
+
     // ------------------------------------------------------------ input
 
     fn mouse_move(&mut self, x: f32, y: f32, st: &PlayerState, data: &UiData, now: f64, out: &mut Vec<Command>) {
@@ -1516,6 +1622,9 @@ impl S {
         if let Some(i) = self.slider_drag {
             self.slide_to(i, x, data, now, out);
         }
+        if let Some(i) = self.fit_drag {
+            self.fit_slide_to(i, x, st, out);
+        }
         if let Some((sy, off)) = self.scroll_drag {
             if let Some((r, _, _)) = self.sheet_geom {
                 let max = (self.sheet_content_h - r.h).max(1.0);
@@ -1540,10 +1649,11 @@ impl S {
             self.list_move(y, data, now);
         }
         let holding = self.pl_drag.as_ref().map(|d| d.active).unwrap_or(false);
-        let id = match self.slider_drag {
-            Some(i) => Id::Slider(i),
-            None if holding => Id::DrawerBg,
-            None => self.hit_id(x, y),
+        let id = match (self.slider_drag, self.fit_drag) {
+            (Some(i), _) => Id::Slider(i),
+            (_, Some(i)) => Id::FitSlider(i),
+            (None, None) if holding => Id::DrawerBg,
+            (None, None) => self.hit_id(x, y),
         };
         self.set_hover(id, now);
         self.seek_hover = id == Id::Seek || self.seek_drag;
@@ -1559,7 +1669,9 @@ impl S {
         self.vol_knob.out(if matches!(id, Id::VolSlider) || self.vol_drag { 1.0 } else { 0.0 }, now, 0.15);
         // Popup rows: the highlight follows the pointer and glides.
         if let Some(pop) = &mut self.pop {
-            if let Some(i) = self.pop_rows.iter().position(|(rid, _)| *rid == id) {
+            if matches!(id, Id::FitSlider(_) | Id::FitVal(_) | Id::FitReset) {
+                pop.hl_a.out(0.0, now, 0.12);
+            } else if let Some(i) = self.pop_rows.iter().position(|(rid, _)| *rid == id) {
                 let r = self.pop_rows[i].1;
                 pop.set_hl(i, r, now);
             } else if !id.is_popup() {
@@ -1573,7 +1685,7 @@ impl S {
         if id != self.tip_block {
             self.tip_block = Id::None;
         }
-        let tip = if (self.pop.is_some() && !matches!(id, Id::SubFile | Id::AudioFile)) || self.upd_open || self.seek_drag || self.vol_drag || id == self.tip_block {
+        let tip = if (self.pop.is_some() && !matches!(id, Id::SubFile | Id::AudioFile | Id::FitVal(_))) || self.upd_open || self.seek_drag || self.vol_drag || self.fit_drag.is_some() || id == self.tip_block {
             None
         } else {
             self.tip_for(id, st, data)
@@ -1653,6 +1765,7 @@ impl S {
             Id::ListBtn => s("Playlist", ""),
             Id::SpeedBtn => s("Speed", "[  ]"),
             Id::FitBtn => s("Picture size", ""),
+            Id::FitVal(_) => s("Reset to 100%", ""),
             Id::MoreBtn => s("More", ""),
             Id::FullBtn => {
                 if st.fullscreen {
@@ -1698,7 +1811,7 @@ impl S {
             p.hl_a.out(0.0, now, 0.12);
         }
         // Controls hide 0.6 s after the pointer leaves a playing window.
-        if st.is_playing() && !self.seek_drag && !self.vol_drag {
+        if st.is_playing() && !self.seek_drag && !self.vol_drag && self.fit_drag.is_none() {
             self.last_act = self.last_act.min(now - 2.5 + 0.6);
         }
     }
@@ -1795,6 +1908,10 @@ impl S {
                 self.slider_drag = Some(i);
                 self.slide_to(i, x, data, now, out);
             }
+            Id::FitSlider(i) => {
+                self.fit_drag = Some(i);
+                self.fit_slide_to(i, x, st, out);
+            }
             Id::SheetScroll => {
                 if let Some((r, _, _)) = self.sheet_geom {
                     let track = r.h;
@@ -1853,7 +1970,7 @@ impl S {
             self.release(now);
             return;
         }
-        if self.scroll_drag.take().is_some() || self.slider_drag.take().is_some() {
+        if self.scroll_drag.take().is_some() || self.slider_drag.take().is_some() || self.fit_drag.take().is_some() {
             self.release(now);
             return;
         }
@@ -1881,6 +1998,11 @@ impl S {
             return;
         }
         let id = self.hit_id(x, y);
+        if let Id::FitSlider(i) = id {
+            self.fit_drag = None;
+            self.set_fit_axis(i, 1.0, st, out);
+            return;
+        }
         if (id == Id::None || (id == Id::TabBg && st.fullscreen && y < 36.0))
             && !self.sheet_open
             && (st.has_media() || (st.fullscreen && y < 36.0))
@@ -1894,8 +2016,34 @@ impl S {
         self.mouse_down(x, y, button, st, data, now, out);
     }
 
-    fn wheel(&mut self, x: f32, y: f32, delta: f32, st: &PlayerState, now: f64, out: &mut Vec<Command>) {
+    fn wheel(&mut self, x: f32, y: f32, delta: f32, mods: Modifiers, st: &PlayerState, now: f64, out: &mut Vec<Command>) {
         let id = self.hit_id(x, y);
+        // Two-finger touchpad pinch-to-zoom (Windows Precision Touchpad sends WM_MOUSEWHEEL + MK_CONTROL)
+        // and Ctrl+Wheel zoom the video smoothly.
+        if mods.ctrl && st.has_media() && !self.sheet_open {
+            let next = if delta.abs() >= 0.9 {
+                self.zoom_acc = 0.0;
+                let step = 0.05 * delta.signum() as f64;
+                clamp_video_scale(((st.video_zoom + step) * 20.0).round() / 20.0)
+            } else {
+                self.zoom_acc += delta * 0.25;
+                let pct = (self.zoom_acc * 100.0).trunc();
+                if pct == 0.0 {
+                    return;
+                }
+                self.zoom_acc -= pct / 100.0;
+                clamp_video_scale(st.video_zoom + (pct as f64) / 100.0)
+            };
+            if (next - st.video_zoom).abs() >= 0.005 {
+                out.push(Command::SetVideoTransform {
+                    zoom: next,
+                    scale_x: st.video_scale_x,
+                    scale_y: st.video_scale_y,
+                });
+            }
+            self.show_pill(&format!("Zoom {}%", (next * 100.0).round() as i32), None, None, false, now);
+            return;
+        }
         if self.sheet_open {
             if let Some((r, _, _)) = self.sheet_geom {
                 let sr = R::new(r.x - 20.0, r.y - 60.0, r.w + 40.0, r.h + 80.0);
@@ -1907,6 +2055,11 @@ impl S {
         }
         if let Some(pop) = &mut self.pop {
             if id.is_popup() {
+                if let Id::FitSlider(i) | Id::FitVal(i) = id {
+                    let step = if delta > 0.0 { 0.05 } else { -0.05 };
+                    self.step_fit_axis(i, step, st, out);
+                    return;
+                }
                 // A list of results takes the wheel until it is at its end.
                 if self.hit_lists.values_mut().any(|l| l.wheel(x, y, -delta * lists::HIT_H, now)) {
                     return;
@@ -2268,6 +2421,13 @@ impl S {
                     KeyCode::Tab if mods.shift => cur.map(|i| (i + n - 1) % n).unwrap_or(n - 1),
                     KeyCode::Down | KeyCode::Tab => cur.map(|i| (i + 1) % n).unwrap_or(0),
                     _ => {
+                        if let Some(i) = cur {
+                            if let Id::FitSlider(axis) = self.pop_rows[i].0 {
+                                let step = if k == KeyCode::Right { 0.05 } else { -0.05 };
+                                self.step_fit_axis(axis, step, st, out);
+                                return true;
+                            }
+                        }
                         // Left / Right: jump to the nearest row in the other column (Audio & subtitles),
                         // or leave / enter a More sub-page.
                         if pop.kind == PopKind::More {
@@ -2637,7 +2797,7 @@ impl Ui for PlayerUi {
             UiEvent::MouseDown { x, y, button, .. } => s.mouse_down(x, y, button, st, data, now, &mut out),
             UiEvent::MouseUp { x, y, button, .. } => s.mouse_up(x, y, button, st, data, now, &mut out),
             UiEvent::DoubleClick { x, y, button } => s.double_click(x, y, button, st, data, now, &mut out),
-            UiEvent::Wheel { x, y, delta, .. } => s.wheel(x, y, delta, st, now, &mut out),
+            UiEvent::Wheel { x, y, delta, mods } => s.wheel(x, y, delta, mods, st, now, &mut out),
             UiEvent::Key { vk, scan, mods, repeat } => s.key(vk, scan, mods, repeat, st, data, now, &mut out),
             UiEvent::DragEnter { x, y, paths } => s.drag_enter(x, y, &paths, st, now),
             UiEvent::DragOver { x, y } => {
@@ -2673,6 +2833,7 @@ impl Ui for PlayerUi {
                     s.pending_click = None;
                     s.scroll_drag = None;
                     s.slider_drag = None;
+                    s.fit_drag = None;
                     s.pl_drag = None;
                     s.release(now);
                 }
@@ -2778,6 +2939,59 @@ mod tests {
         let mut ui = PlayerUi::with_font(None);
         let out = key(&mut ui, 0x26, 0x48, &st, &d, 1.0);
         assert!(out.contains(&Command::SetVolume { volume: 200.0 }));
+    }
+
+    #[test]
+    fn picture_size_scale_mapping_wheel_and_reset() {
+        assert!((scale_to_frac(0.5) - 0.0).abs() < 1e-4);
+        assert!((scale_to_frac(1.0) - 0.5).abs() < 1e-4);
+        assert!((scale_to_frac(2.0) - 1.0).abs() < 1e-4);
+        assert_eq!(frac_to_scale(0.0, true), 0.5);
+        assert_eq!(frac_to_scale(0.5, true), 1.0);
+        assert_eq!(frac_to_scale(0.51, true), 1.0); // magnetic snap around 100%
+        assert_eq!(frac_to_scale(0.75, true), 1.5);
+        assert_eq!(frac_to_scale(1.0, true), 2.0);
+
+        let mut s = Settings::default();
+        s.video_fit = "fill".into();
+        let k = Keymap::default_keymap();
+        let d = data(&s, &k, 1);
+        let mut st = playing();
+        st.video_zoom = 1.25;
+        st.video_scale_x = 0.85;
+        let mut ui = PlayerUi::with_font(None);
+        ui.event(UiEvent::StateChanged, &st, &d, 0.9);
+        ui.s.toggle_popup(PopKind::Fit, None, 1.0);
+        let sl0 = R::new(100.0, 200.0, 180.0, 32.0);
+        let val1 = R::new(290.0, 236.0, 40.0, 24.0);
+        let rst = R::new(260.0, 160.0, 66.0, 22.0);
+        ui.s.hits = vec![
+            Hit { r: sl0, id: Id::FitSlider(0), focus: false },
+            Hit { r: val1, id: Id::FitVal(1), focus: false },
+            Hit { r: rst, id: Id::FitReset, focus: false },
+        ];
+        // Wheel over Zoom slider nudges by +5%.
+        let out = ui.event(UiEvent::Wheel { x: sl0.cx(), y: sl0.cy(), delta: 1.0, mods: Modifiers::NONE }, &st, &d, 1.1);
+        assert!(out.contains(&Command::SetVideoTransform { zoom: 1.30, scale_x: 0.85, scale_y: 1.0 }), "{out:?}");
+        // Clicking Width value pill resets only Width back to 100%.
+        ui.event(UiEvent::MouseDown { x: val1.cx(), y: val1.cy(), button: MouseButton::Left, mods: Modifiers::NONE }, &st, &d, 1.2);
+        let out = ui.event(UiEvent::MouseUp { x: val1.cx(), y: val1.cy(), button: MouseButton::Left, mods: Modifiers::NONE }, &st, &d, 1.25);
+        assert!(out.contains(&Command::SetVideoTransform { zoom: 1.25, scale_x: 1.0, scale_y: 1.0 }), "{out:?}");
+        // Clicking Reset restores Fit + 100% on all axes.
+        ui.event(UiEvent::MouseDown { x: rst.cx(), y: rst.cy(), button: MouseButton::Left, mods: Modifiers::NONE }, &st, &d, 1.3);
+        let out = ui.event(UiEvent::MouseUp { x: rst.cx(), y: rst.cy(), button: MouseButton::Left, mods: Modifiers::NONE }, &st, &d, 1.35);
+        assert!(out.contains(&Command::SetVideoTransform { zoom: 1.0, scale_x: 1.0, scale_y: 1.0 }), "{out:?}");
+        assert!(out.iter().any(|c| matches!(c, Command::UpdateSettings { settings } if settings.video_fit == "fit")), "{out:?}");
+
+        // Touchpad pinch-to-zoom (fractional delta + ctrl) zooms smoothly without touching volume.
+        let mut st2 = playing();
+        let out = ui.event(UiEvent::Wheel { x: 400.0, y: 200.0, delta: 0.20, mods: Modifiers::CTRL }, &st2, &d, 1.5);
+        assert!(out.contains(&Command::SetVideoTransform { zoom: 1.05, scale_x: 1.0, scale_y: 1.0 }), "{out:?}");
+        assert!(!out.iter().any(|c| matches!(c, Command::SetVolume { .. })));
+        st2.video_zoom = 1.05;
+        // Discrete Ctrl+Wheel notch steps by 5%.
+        let out = ui.event(UiEvent::Wheel { x: 400.0, y: 200.0, delta: -1.0, mods: Modifiers::CTRL }, &st2, &d, 1.6);
+        assert!(out.contains(&Command::SetVideoTransform { zoom: 1.0, scale_x: 1.0, scale_y: 1.0 }), "{out:?}");
     }
 
     #[test]

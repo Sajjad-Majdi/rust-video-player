@@ -905,7 +905,7 @@ impl S {
                     }
                     Id::AvBtn => {
                         let on = self.sub_on_tw.get(c);
-                        p.icon(ic::SUBS, cx, cy, 19.0, ic_c.mix(pal.accent, on));
+                        p.glyph_av(cx, cy, ic_c.mix(pal.accent, on));
                         if on > 0.01 {
                             let lw = 16.0 * on;
                             p.fill_rr(cx - lw * 0.5, r.y + 33.0, lw, 2.5, 1.25, pal.accent);
@@ -914,7 +914,7 @@ impl S {
 
                     Id::FitBtn => {
                         // Marked like the subtitle button while the picture is not shown the normal way.
-                        let on = self.fit_tw.iter().map(|t| t.get(c)).fold(0.0, f32::max);
+                        let on = self.fit_custom_tw.get(c);
                         let col = ic_c.mix(pal.accent, on);
                         // A screen, and the film on it as large as it is now.
                         let w: [f32; 3] = [0, 1, 2].map(|i| self.fit_tw[i].get(c));

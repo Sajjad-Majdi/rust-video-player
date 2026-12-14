@@ -16,7 +16,9 @@ const PAD: f32 = 6.0;
 pub const SUGGEST_S: f64 = 12.0;
 
 pub const HIT_H: f32 = 46.0;
-pub const FIT_H: f32 = 104.0;
+pub const FIT_H: f32 = 74.0;
+pub const FIT_HEAD_H: f32 = 28.0;
+pub const FIT_SLIDER_H: f32 = 34.0;
 /// Keys of the three states of a download button.
 const G_HIT_ANIM: u8 = 200;
 /// Results of a language that are seen without scrolling.
@@ -571,15 +573,40 @@ impl S {
                 }
                 return true;
             }
-            RowKind::Fits(first, cur) => {
-                for i in *first..*first + 2 {
-                    let tw_ = rr.w * 0.5;
-                    let t = R::new(rr.x + (i - first) as f32 * tw_, rr.y, tw_, rr.h);
+            RowKind::Fits(cur) => {
+                let tw_ = rr.w * 0.25;
+                for i in 0..4u8 {
+                    let t = R::new(rr.x + i as f32 * tw_, rr.y, tw_, rr.h);
                     self.draw_fit(p, c, i, i == *cur, t);
                     if live {
-                        rows_out.push((Id::Row(G_FIT, i as u16), t.inset(3.0)));
+                        rows_out.push((Id::Row(G_FIT, i as u16), t.inset(2.0)));
                     }
                 }
+                return true;
+            }
+            RowKind::FitAdjustHead(modified) => {
+                p.text_v(&r.label, rr.x + 10.0, cy + 1.0, 12.0, W_SEMI, pal.t3, 120.0);
+                let rt = tw(&mut self.sel, Id::FitReset, if *modified { 1.0 } else { 0.0 });
+                rt.to(if *modified { 1.0 } else { 0.0 }, now, 0.28, if *modified { Ease::Spring } else { Ease::Out });
+                let k = rt.get(c);
+                if k > 0.01 {
+                    let reset = R::new(rr.r() - 8.0 - 66.0, cy - 11.0, 66.0, 22.0);
+                    let (hv, pr) = self.hp(Id::FitReset, c);
+                    p.push_alpha(k.min(1.0));
+                    p.push_scale((0.75 + 0.25 * k) * (1.0 - 0.06 * pr), reset.cx(), reset.cy());
+                    p.fill_rr(reset.x, reset.y, reset.w, reset.h, 11.0, pal.accent.with_a(0.10 + 0.09 * hv));
+                    p.icon(ic::UNDO, reset.x + 14.0, reset.cy(), 10.5, pal.accent);
+                    p.text_v("Reset", reset.x + 24.0, reset.cy(), 11.5, W_SEMI, pal.accent, 40.0);
+                    p.pop();
+                    p.pop_alpha();
+                    if live && *modified {
+                        rows_out.push((Id::FitReset, reset));
+                    }
+                }
+                return true;
+            }
+            RowKind::FitSlider(axis, scale) => {
+                self.draw_fit_slider(p, c, *axis, &r.label, *scale, rr, live, rows_out);
                 return true;
             }
             RowKind::Get => {
@@ -743,34 +770,125 @@ impl S {
         let k = tw(&mut self.sel, id, if on { 1.0 } else { 0.0 });
         k.to(if on { 1.0 } else { 0.0 }, c.now, 0.28, Ease::Out);
         let k = k.get(c);
-        let (sw, sh) = (96.0, 54.0);
-        let (cx, cy) = (t.cx(), t.y + 14.0 + sh * 0.5);
+        let (sw, sh) = ((t.w - 14.0).clamp(48.0, 64.0), 36.0);
+        let (cx, cy) = (t.cx(), t.y + 10.0 + sh * 0.5);
         // The film is 2.39 : 1.
         let fit = (sw, sw / 2.39);
         let (fw, fh) = match i {
             0 => fit,
             1 => (sh * 2.39, sh),
             2 => (sw, sh),
-            _ => (fit.0 * 0.55, fit.1 * 0.55),
+            _ => (fit.0 * 0.56, fit.1 * 0.56),
         };
-        p.push_scale(1.0 + 0.03 * hv - 0.04 * pr, cx, cy);
+        p.push_scale(1.0 + 0.04 * hv - 0.05 * pr, cx, cy);
         if fw > sw + 1.0 {
-            p.push_alpha(0.22);
-            film_scene(p, cx, cy, fw, fh);
-            p.pop_alpha();
+            let peek = sw + 10.0;
+            if p.push_rr_mask(cx - peek * 0.5, cy - sh * 0.5, peek, sh, 4.0) {
+                p.push_alpha(0.22);
+                film_scene(p, cx, cy, fw, fh);
+                p.pop_alpha();
+                p.pop_layer();
+            }
         }
-        p.fill_rr(cx - sw * 0.5, cy - sh * 0.5, sw, sh, 6.0, C::hex(0x0B0D12));
-        if p.push_rr_mask(cx - sw * 0.5, cy - sh * 0.5, sw, sh, 6.0) {
+        p.fill_rr(cx - sw * 0.5, cy - sh * 0.5, sw, sh, 5.0, C::hex(0x0B0D12));
+        if p.push_rr_mask(cx - sw * 0.5, cy - sh * 0.5, sw, sh, 5.0) {
             film_scene(p, cx, cy, fw, fh);
             p.pop_layer();
         }
-        p.stroke_rr(cx - sw * 0.5 - 0.5, cy - sh * 0.5 - 0.5, sw + 1.0, sh + 1.0, 6.5, pal.t1.with_a(0.30), 1.0);
+        p.stroke_rr(cx - sw * 0.5 - 0.5, cy - sh * 0.5 - 0.5, sw + 1.0, sh + 1.0, 5.5, pal.t1.with_a(0.28), 1.0);
         if k > 0.01 {
-            let g = 1.0 + 2.5 * k;
-            p.stroke_rr(cx - sw * 0.5 - g, cy - sh * 0.5 - g, sw + 2.0 * g, sh + 2.0 * g, 6.0 + g, pal.accent.with_a(k), 2.0);
+            let g = 1.0 + 2.0 * k;
+            p.stroke_rr(cx - sw * 0.5 - g, cy - sh * 0.5 - g, sw + 2.0 * g, sh + 2.0 * g, 5.0 + g, pal.accent.with_a(k), 2.0);
         }
         p.pop();
-        p.text_c(super::panels::FIT_NAMES[i as usize & 3], cx, t.b() - 18.0, 13.0, W_SEMI, pal.t1.mix(pal.accent, k), t.w - 8.0);
+        p.text_c(super::panels::FIT_NAMES[i as usize & 3], cx, t.b() - 13.0, 11.5, W_SEMI, pal.t2.mix(pal.accent, k).mix(pal.t1, (1.0 - k) * 0.5), t.w - 4.0);
+    }
+
+    /// Compact center-anchored bipolar slider for Zoom (0), Width (1), and Height (2).
+    /// Center notch marks 100%; accent fill grows outward from 100%; clicking the readout resets that axis.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_fit_slider(
+        &mut self,
+        p: &mut P,
+        c: &Clock,
+        axis: u8,
+        label: &str,
+        scale: f64,
+        rr: R,
+        live: bool,
+        rows_out: &mut Vec<(Id, R)>,
+    ) {
+        let pal = p.pal;
+        let cy = rr.cy();
+        let id = Id::FitSlider(axis);
+        let val_id = Id::FitVal(axis);
+        let pct = (scale * 100.0).round() as i32;
+        let modified = pct != 100;
+        let (hv, _) = self.hp(id, c);
+        let held = self.fit_drag == Some(axis);
+        let gt = tw(&mut self.item_w, id, 0.0);
+        gt.out(if held { 1.0 } else { 0.65 * hv }, c.now, 0.14);
+        let g = gt.get(c);
+
+        // Mini axis glyph + label.
+        let glyph_col = if modified { pal.accent } else { pal.t2.mix(pal.t1, hv * 0.5) };
+        glyph_fit_axis(p, rr.x + 16.0, cy, axis, glyph_col);
+        p.text_v(label, rr.x + 28.0, cy, 12.5, if modified { W_SEMI } else { W_REG }, pal.t1, 48.0);
+
+        // Bipolar track (center = 100%).
+        let x0 = rr.x + 80.0;
+        let x1 = (rr.r() - 54.0).max(x0 + 40.0);
+        let mid = (x0 + x1) * 0.5;
+        let f = scale_to_frac(scale);
+        let vt = tw(&mut self.sel, id, f);
+        if held {
+            vt.snap(f);
+        } else {
+            vt.out(f, c.now, 0.16);
+        }
+        let vx = x0 + (x1 - x0) * vt.get(c);
+        let th = 4.0 + 1.5 * g;
+        p.fill_rr(x0, cy - th * 0.5, x1 - x0, th, th * 0.5, pal.t1.with_a(0.15));
+        // Subtle 100% neutral center notch.
+        p.fill_rr(mid - 0.75, cy - 4.5, 1.5, 9.0, 0.75, pal.t1.with_a(0.28));
+        // Fill outward from the 100% center mark to the thumb.
+        let fill_l = mid.min(vx);
+        let fill_w = (vx - mid).abs();
+        if fill_w > 0.5 {
+            p.fill_rr(fill_l, cy - th * 0.5, fill_w, th, th * 0.5, pal.accent);
+        }
+        // Tactile thumb.
+        let thumb_col = if modified || held || hv > 0.05 {
+            pal.t2.mix(pal.accent, if modified || held { 1.0 } else { 0.4 + 0.6 * hv })
+        } else {
+            pal.t2.mix(pal.t1, 0.35)
+        };
+        let tr = 6.2 + 1.5 * g;
+        p.fill_circle(vx, cy + 0.8, tr, C::hex(0x000000).with_a(0.16));
+        p.fill_circle(vx, cy, tr, thumb_col);
+        p.fill_circle(vx, cy, 2.5 + 0.6 * g, WHITE.with_a(0.92));
+
+        // Percentage readout (clickable to reset this single axis when modified).
+        let val_r = R::new(rr.r() - 46.0, cy - 12.0, 40.0, 24.0);
+        let (vhv, vpr) = self.hp(val_id, c);
+        if modified {
+            p.push_scale(1.0 - 0.06 * vpr, val_r.cx(), cy);
+            if vhv > 0.01 {
+                p.fill_rr(val_r.x, val_r.y, val_r.w, val_r.h, 7.0, pal.accent.with_a(0.11 * vhv));
+            }
+            p.text_r(&format!("{pct}%"), val_r.r() - 4.0, cy, 12.0, W_SEMI, pal.accent, val_r.w - 4.0);
+            p.pop();
+        } else {
+            p.text_r("100%", val_r.r() - 4.0, cy, 12.0, W_REG, pal.t3, val_r.w - 4.0);
+        }
+
+        if live {
+            self.fit_geom[(axis as usize).min(2)] = (x0, x1);
+            rows_out.push((id, R::new(x0 - 10.0, rr.y + 1.0, (x1 - x0) + 20.0, rr.h - 2.0)));
+            if modified {
+                rows_out.push((val_id, val_r));
+            }
+        }
     }
 
     /// Folder button: something from this PC.
@@ -1018,5 +1136,30 @@ impl S {
             self.show_pill("Subtitle added", Some(ic::SUBS), None, false, now);
         }
         self.loaded_seen = n;
+    }
+}
+
+/// Crisp 12×12 vector glyphs for Zoom (diagonal expand), Width (↔), and Height (↕).
+fn glyph_fit_axis(p: &P, cx: f32, cy: f32, axis: u8, col: C) {
+    let sw = 1.4;
+    match axis {
+        0 => {
+            // Diagonal expand arrows (bottom-left <-> top-right)
+            p.line(cx - 4.0, cy + 4.0, cx + 4.0, cy - 4.0, col, sw);
+            p.polyline(&[(cx + 0.5, cy - 4.0), (cx + 4.0, cy - 4.0), (cx + 4.0, cy - 0.5)], col, sw);
+            p.polyline(&[(cx - 0.5, cy + 4.0), (cx - 4.0, cy + 4.0), (cx - 4.0, cy + 0.5)], col, sw);
+        }
+        1 => {
+            // Horizontal double-arrow ↔
+            p.line(cx - 4.8, cy, cx + 4.8, cy, col, sw);
+            p.polyline(&[(cx - 2.3, cy - 2.6), (cx - 4.8, cy), (cx - 2.3, cy + 2.6)], col, sw);
+            p.polyline(&[(cx + 2.3, cy - 2.6), (cx + 4.8, cy), (cx + 2.3, cy + 2.6)], col, sw);
+        }
+        _ => {
+            // Vertical double-arrow ↕
+            p.line(cx, cy - 4.8, cx, cy + 4.8, col, sw);
+            p.polyline(&[(cx - 2.6, cy - 2.3), (cx, cy - 4.8), (cx + 2.6, cy - 2.3)], col, sw);
+            p.polyline(&[(cx - 2.6, cy + 2.3), (cx, cy + 4.8), (cx + 2.6, cy + 2.3)], col, sw);
+        }
     }
 }

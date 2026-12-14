@@ -19,7 +19,7 @@ const REPLY_SEEK_MASK: u64 = 0x5EED_0000_0000_0000;
 const REPLY_LOAD_MASK: u64 = 0x4C4F_0000_0000_0000;
 const REPLY_GEN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
-use crate::core::command::{clamp_speed, clamp_volume, SeekMode, SubSlot};
+use crate::core::command::{clamp_speed, clamp_video_scale, clamp_volume, SeekMode, SubSlot};
 use crate::core::paths::normalize_path_key;
 use crate::core::settings::Settings;
 use crate::core::state::{AudioTrack, SubtitleTrack, VideoSize};
@@ -150,6 +150,11 @@ pub struct MpvEngine {
     sub_plain: [bool; 2],
     applied: Settings,
     fit_mode: VideoFitMode,
+    video_zoom: f64,
+    video_scale_x: f64,
+    video_scale_y: f64,
+    applied_scale_x: f64,
+    applied_scale_y: f64,
     ambient_wanted: bool,
     ambient_active: bool,
     ambient_shader_path: Option<PathBuf>,
@@ -235,6 +240,11 @@ impl MpvEngine {
             sub_plain: [true; 2],
             applied: settings.clone(),
             fit_mode,
+            video_zoom: 1.0,
+            video_scale_x: 1.0,
+            video_scale_y: 1.0,
+            applied_scale_x: 1.0,
+            applied_scale_y: 1.0,
             ambient_wanted,
             ambient_active,
             ambient_shader_path,
@@ -703,10 +713,41 @@ impl MpvEngine {
         Ok(())
     }
 
+    pub fn set_video_transform(&mut self, zoom: f64, scale_x: f64, scale_y: f64) {
+        let z = clamp_video_scale(zoom);
+        let sx = clamp_video_scale(scale_x);
+        let sy = clamp_video_scale(scale_y);
+        self.video_zoom = z;
+        self.video_scale_x = sx;
+        self.video_scale_y = sy;
+        let mode = self.fit_mode;
+        let ambient = self.ambient_wanted;
+        self.apply_video_presentation(mode, ambient);
+        let eff_x = (z * sx * 1000.0).round() / 1000.0;
+        let eff_y = (z * sy * 1000.0).round() / 1000.0;
+        if (eff_x - self.applied_scale_x).abs() >= 0.0005 {
+            self.applied_scale_x = eff_x;
+            let _ = self.set_property_double_async("video-scale-x", eff_x);
+        }
+        if (eff_y - self.applied_scale_y).abs() >= 0.0005 {
+            self.applied_scale_y = eff_y;
+            let _ = self.set_property_double_async("video-scale-y", eff_y);
+        }
+    }
+
+    fn has_custom_scale(&self) -> bool {
+        (self.video_zoom - 1.0).abs() >= 0.005
+            || (self.video_scale_x - 1.0).abs() >= 0.005
+            || (self.video_scale_y - 1.0).abs() >= 0.005
+    }
+
     fn apply_video_presentation(&mut self, mode: VideoFitMode, ambient_wanted: bool) {
         let rotated = self.video_rotate.rem_euclid(180) == 90;
-        let want_ambient =
-            ambient_wanted && mode == VideoFitMode::Fit && !rotated && self.ambient_shader_path.is_some();
+        let want_ambient = ambient_wanted
+            && mode == VideoFitMode::Fit
+            && !rotated
+            && !self.has_custom_scale()
+            && self.ambient_shader_path.is_some();
 
         if self.fit_mode == mode && self.ambient_wanted == ambient_wanted && self.ambient_active == want_ambient {
             return;
@@ -798,9 +839,6 @@ impl MpvEngine {
         }
         if old.preferred_audio_langs != settings.preferred_audio_langs {
             let _ = self.set_property_str_async("alang", &settings.preferred_audio_langs.join(","));
-        }
-        if old.volume != settings.volume {
-            self.set_volume(settings.volume);
         }
         if old.muted != settings.muted {
             self.set_muted(settings.muted);

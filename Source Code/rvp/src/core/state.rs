@@ -82,6 +82,19 @@ pub struct PlayerState {
     /// Delay of the top subtitle in seconds.
     #[serde(default)]
     pub sub_delay_top: f64,
+    /// Per-session uniform picture zoom (`0.5..=2.0`, `1.0` = 100%).
+    #[serde(default = "default_video_scale")]
+    pub video_zoom: f64,
+    /// Per-session horizontal width multiplier (`0.5..=2.0`, `1.0` = 100%).
+    #[serde(default = "default_video_scale")]
+    pub video_scale_x: f64,
+    /// Per-session vertical height multiplier (`0.5..=2.0`, `1.0` = 100%).
+    #[serde(default = "default_video_scale")]
+    pub video_scale_y: f64,
+}
+
+fn default_video_scale() -> f64 {
+    1.0
 }
 
 impl Default for PlayerState {
@@ -113,6 +126,9 @@ impl Default for PlayerState {
             engine_ready: false,
             sub_delay: 0.0,
             sub_delay_top: 0.0,
+            video_zoom: 1.0,
+            video_scale_x: 1.0,
+            video_scale_y: 1.0,
         }
     }
 }
@@ -129,6 +145,12 @@ impl PlayerState {
 
     pub fn has_media(&self) -> bool {
         self.path.is_some()
+    }
+
+    pub fn has_custom_video_scale(&self) -> bool {
+        (self.video_zoom - 1.0).abs() >= 0.005
+            || (self.video_scale_x - 1.0).abs() >= 0.005
+            || (self.video_scale_y - 1.0).abs() >= 0.005
     }
 
     pub fn selected_subtitle(&self) -> Option<&SubtitleTrack> {

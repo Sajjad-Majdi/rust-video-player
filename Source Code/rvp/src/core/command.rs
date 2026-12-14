@@ -12,6 +12,9 @@ pub const MIN_SPEED: f64 = 0.25;
 pub const MAX_SPEED: f64 = 4.0;
 pub const SPEED_STEP: f64 = 0.25;
 
+pub const MIN_VIDEO_SCALE: f64 = 0.5;
+pub const MAX_VIDEO_SCALE: f64 = 2.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeekMode {
@@ -140,6 +143,8 @@ pub enum Command {
     /// Hide the update card for a day.
     /// Open the file explorer at the folder of the video, to go on with another one.
     ChangeFolder,
+    /// Live picture zoom and independent horizontal/vertical scale multipliers (`0.5..=2.0`, `1.0` = 100%).
+    SetVideoTransform { zoom: f64, scale_x: f64, scale_y: f64 },
 }
 
 /// Place of a subtitle on the picture.
@@ -164,6 +169,14 @@ pub fn clamp_speed(s: f64) -> f64 {
         return 1.0;
     }
     (s.clamp(MIN_SPEED, MAX_SPEED) * 100.0).round() / 100.0
+}
+
+/// Clamp a video zoom or axis scale factor into `[0.5, 2.0]` (50%..=200%), rounded to whole percent.
+pub fn clamp_video_scale(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 1.0;
+    }
+    (v.clamp(MIN_VIDEO_SCALE, MAX_VIDEO_SCALE) * 100.0).round() / 100.0
 }
 
 #[cfg(test)]

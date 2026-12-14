@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::command::clamp_volume;
 use crate::core::paths::{data_dir, write_atomic};
 
-pub const SETTINGS_VERSION: u32 = 1;
+pub const SETTINGS_VERSION: u32 = 2;
 pub const SETTINGS_FILE_NAME: &str = "settings.json";
 pub const MIN_SUBTITLE_SIZE: u32 = 12;
 pub const MAX_SUBTITLE_SIZE: u32 = 120;
@@ -99,6 +99,10 @@ impl Default for Settings {
 impl Settings {
     /// Normalize any out-of-range values loaded from disk or UI input.
     pub fn sanitize(&mut self) {
+        if self.version < SETTINGS_VERSION {
+            // Pre-v2 stored the last playing video's volume globally; reset default app volume cleanly.
+            self.volume = 100.0;
+        }
         self.version = SETTINGS_VERSION;
         if self.theme_id.trim().is_empty() {
             self.theme_id = "frost".to_string();
@@ -288,6 +292,21 @@ mod tests {
         let reloaded = SettingsStore::load_from_dir(&dir);
         assert_eq!(store.get(), reloaded.get());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1_settings_resets_legacy_global_volume_to_100() {
+        let dir = make_temp_dir("v1_migrate");
+        fs::write(
+            dir.join(SETTINGS_FILE_NAME),
+            r#"{"version": 1, "theme_id": "midnight", "volume": 145.0}"#,
+        )
+        .unwrap();
+        let store = SettingsStore::load_from_dir(&dir);
+        assert_eq!(store.get().version, SETTINGS_VERSION);
+        assert_eq!(store.get().theme_id, "midnight");
+        assert_eq!(store.get().volume, 100.0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

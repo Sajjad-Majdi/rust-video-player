@@ -9,4 +9,5 @@ pub mod settings;
 pub mod state;
 pub mod subfile;
 pub mod subtitles;
+pub mod volume;
 pub mod zipread;

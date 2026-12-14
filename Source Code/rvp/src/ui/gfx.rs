@@ -884,6 +884,52 @@ impl<'a> P<'a> {
         }
     }
 
+    /// Subtitle frame with an audio waveform cutout at top-right (Audio & subtitles button).
+    pub fn glyph_av(&self, cx: f32, cy: f32, c: C) {
+        if c.a * self.alpha <= 0.002 {
+            return;
+        }
+        // Rounded subtitle frame (bottom-left), cleanly opened at top-right for the audio waveform.
+        let (x0, x1) = (cx - 9.0, cx + 7.5);
+        let (y0, y1) = (cy - 5.2, cy + 6.8);
+        let r = 3.0;
+        let arc = |px: f32, py: f32| D2D1_ARC_SEGMENT {
+            point: v2!(px, py),
+            size: D2D_SIZE_F { width: r, height: r },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_SMALL,
+        };
+        unsafe {
+            let Ok(path) = self.g.factory.CreatePathGeometry() else { return };
+            let Ok(sink) = path.Open() else { return };
+            // Open path going counter-clockwise: top-middle -> top-left -> bottom-left -> bottom-right -> right-middle.
+            sink.BeginFigure(v2!(cx - 0.5, y0), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddLine(v2!(x0 + r, y0));
+            sink.AddArc(&arc(x0, y0 + r));
+            sink.AddLine(v2!(x0, y1 - r));
+            sink.AddArc(&arc(x0 + r, y1));
+            sink.AddLine(v2!(x1 - r, y1));
+            sink.AddArc(&arc(x1, y1 - r));
+            sink.AddLine(v2!(x1, cy + 1.0));
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            let _ = sink.Close();
+            self.dc.DrawGeometry(&path, self.brush(c), 1.5, &self.g.round);
+        }
+        // Two staggered subtitle lines along the bottom of the frame.
+        let lh = 1.6;
+        self.fill_rr(x0 + 3.0, cy + 0.6, 5.4, lh, lh * 0.5, c);
+        self.fill_rr(x0 + 9.6, cy + 0.6, 3.0, lh, lh * 0.5, c);
+        self.fill_rr(x0 + 3.0, cy + 3.4, 3.0, lh, lh * 0.5, c);
+        self.fill_rr(x0 + 7.2, cy + 3.4, 5.4, lh, lh * 0.5, c);
+
+        // Three crisp vertical audio waveform bars tucked into the top-right cutout.
+        let wcy = cy - 4.4;
+        for (dx, h) in [(2.2_f32, 4.4_f32), (5.2, 8.2), (8.2, 5.2)] {
+            self.fill_rr(cx + dx - 0.85, wcy - h * 0.5, 1.7, h, 0.85, c);
+        }
+    }
+
     /// Tab shape flush to the window corner: only one corner rounded.
     /// `corner`: 0 = bottom-right rounded (title tab), 1 = bottom-left rounded (window tab).
     fn tab_geom(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, corner: u8) -> Option<ID2D1PathGeometry> {

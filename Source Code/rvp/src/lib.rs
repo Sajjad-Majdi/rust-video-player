@@ -1,7 +1,8 @@
 pub mod core;
 
 pub use crate::core::command::{
-    clamp_speed, clamp_volume, Command, SeekMode, SubSlot, MAX_SPEED, MIN_SPEED, SPEED_STEP, VOLUME_STEP,
+    clamp_speed, clamp_video_scale, clamp_volume, Command, SeekMode, SubSlot, MAX_SPEED,
+    MAX_VIDEO_SCALE, MIN_SPEED, MIN_VIDEO_SCALE, SPEED_STEP, VOLUME_STEP,
 };
 pub use crate::core::keymap::{BindingCondition, KeyBinding, KeyCode, Keymap, Modifiers};
 pub use crate::core::paths::{
@@ -23,4 +24,7 @@ pub use crate::core::subtitles::{
     decode_subtitle_bytes, detect_encoding, detect_language_from_filename,
     discover_external_subtitles, normalize_language_tag, prepare_utf8_subtitle_file,
     DetectedEncoding, DiscoveredSubtitle, PreparedSubtitle,
+};
+pub use crate::core::volume::{
+    VolumeEntry, VolumeStore, DEFAULT_APP_VOLUME, VOLUME_FILE_NAME, VOLUME_MAX_ENTRIES,
 };

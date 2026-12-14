@@ -9,7 +9,7 @@ use rust_video_player::core::keymap::SHORTCUT_GROUPS;
 use rust_video_player::core::settings::VIDEO_FITS;
 
 const ROW_H: f32 = 36.0;
-pub(super) const FIT_NAMES: [&str; 4] = ["Fit", "Fill", "Stretch", "Original size"];
+pub(super) const FIT_NAMES: [&str; 4] = ["Fit", "Fill", "Stretch", "Original"];
 const HEAD_H: f32 = 30.0;
 const SEP_H: f32 = 9.0;
 const DELAY_H: f32 = 40.0;
@@ -44,8 +44,12 @@ pub(super) enum RowKind {
     Get,
     /// "Audio" with the button for a sound file.
     AudioHead,
-    /// Two drawn ways to show the picture: index of the first one, index of the one in use.
-    Fits(u8, u8),
+    /// Four compact visual picture-fit presets in one row; holds active index `0..=3`.
+    Fits(u8),
+    /// "Adjust" header with a spring-animated Reset pill when any picture option is modified.
+    FitAdjustHead(bool),
+    /// Center-anchored bipolar zoom/width/height slider: `(axis 0..=2, current scale 0.5..=2.0)`.
+    FitSlider(u8, f64),
 }
 
 #[derive(Clone)]
@@ -66,6 +70,8 @@ impl RowSpec {
             RowKind::LangHead(..) => 34.0,
             RowKind::Get => 50.0,
             RowKind::Fits(..) => super::lists::FIT_H,
+            RowKind::FitAdjustHead(..) => super::lists::FIT_HEAD_H,
+            RowKind::FitSlider(..) => super::lists::FIT_SLIDER_H,
             RowKind::Delay | RowKind::Slot | RowKind::AudioHead | RowKind::Progress(_) => DELAY_H,
             RowKind::Note(..) | RowKind::Hit { .. } => super::lists::HIT_H,
             _ => ROW_H,
@@ -91,9 +97,17 @@ pub(super) fn fit_index(s: &Settings) -> usize {
     VIDEO_FITS.iter().position(|f| *f == s.video_fit).unwrap_or(0)
 }
 
-fn fit_rows(data: &UiData) -> Vec<RowSpec> {
+fn fit_rows(st: &PlayerState, data: &UiData) -> Vec<RowSpec> {
     let cur = fit_index(data.settings) as u8;
-    [0, 2].map(|i| row(Id::None, "", "", false, RowKind::Fits(i, cur))).into()
+    let modified = cur != 0 || st.has_custom_video_scale();
+    vec![
+        row(Id::None, "", "", false, RowKind::Fits(cur)),
+        row(Id::None, "", "", false, RowKind::Sep),
+        row(Id::None, "Adjust", "", false, RowKind::FitAdjustHead(modified)),
+        row(Id::FitSlider(0), "Zoom", "", false, RowKind::FitSlider(0, st.video_zoom)),
+        row(Id::FitSlider(1), "Width", "", false, RowKind::FitSlider(1, st.video_scale_x)),
+        row(Id::FitSlider(2), "Height", "", false, RowKind::FitSlider(2, st.video_scale_y)),
+    ]
 }
 
 fn audio_detail(codec: Option<&str>, ch: Option<u32>, title: &str, label: &str) -> String {
@@ -196,7 +210,7 @@ impl S {
             }
             2 => {
                 let mut v = vec![row(Id::MoreBack, "Picture size", "", false, RowKind::Back)];
-                v.extend(fit_rows(data));
+                v.extend(fit_rows(st, data));
                 v
             }
             _ => {
@@ -255,7 +269,7 @@ impl S {
         // Columns of rows.
         let cols: Vec<Vec<RowSpec>> = match pop.kind {
             PopKind::Speed => vec![self.speed_rows(st)],
-            PopKind::Fit => vec![fit_rows(data)],
+            PopKind::Fit => vec![fit_rows(st, data)],
             PopKind::File => vec![self.file_rows()],
             PopKind::More => vec![self.more_rows(st, data, pop.page)],
             PopKind::List => Vec::new(),
@@ -268,8 +282,8 @@ impl S {
         let col_w: f32 = match pop.kind {
             PopKind::Speed => 160.0,
             PopKind::File => 250.0,
-            PopKind::Fit => 316.0,
-            PopKind::More => [236.0, 236.0, 316.0][pop.page.min(2) as usize],
+            PopKind::Fit => 320.0,
+            PopKind::More => [236.0, 236.0, 320.0][pop.page.min(2) as usize],
             PopKind::Av => [280.0, 430.0, 240.0][pop.page.min(2) as usize],
             PopKind::List => 0.0,
         };
@@ -863,6 +877,12 @@ impl S {
             if live {
                 self.clip_hit(r, body, id, true);
             }
+            y += 48.0;
+        }
+        {
+            let r = R::new(x - 8.0, y, iw + 16.0, 48.0);
+            p.fill_rect(r.x + 8.0, r.y, r.w - 16.0, 1.0, pal.hair);
+            self.slider_row(p, c, subs::SL_DEFAULT_VOL, "Default volume", r, data, body, live);
             y += 48.0;
         }
         y += 14.0;

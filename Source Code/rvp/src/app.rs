@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 
-use rust_video_player::core::command::{clamp_speed, clamp_volume};
+use rust_video_player::core::command::{clamp_speed, clamp_video_scale, clamp_volume};
 use rust_video_player::core::keymap::Modifiers;
 use rust_video_player::core::paths::{
     data_dir, display_title, is_audio_path, is_subtitle_path, is_video_path, normalize_path_key,
@@ -24,7 +24,7 @@ use rust_video_player::core::subtitles::{
 };
 use rust_video_player::{
     Command, FolderPlaylist, Keymap, PeriodicSaver, PlayerState, PlaylistOrderStore, ResumeStore,
-    SeekMode, Settings, SettingsStore, SubSlot, WindowBounds,
+    SeekMode, Settings, SettingsStore, SubSlot, VolumeStore, WindowBounds,
 };
 use windows::core::{GUID, HRESULT, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
@@ -69,17 +69,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMessageW, GetWindowLongPtrW, GetWindowLongW,
     GetWindowPlacement, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
-    MoveWindow, PeekMessageW, PostMessageW, PostQuitMessage,
+    PeekMessageW, PostMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE,
+    TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE,
     HCURSOR, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT,
     HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP,
     HWND_TOPMOST, IDC_ARROW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PM_REMOVE, QS_ALLINPUT,
     SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETCLIENTAREAANIMATION, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOSIZE,
+    SWP_NOZORDER, SW_MINIMIZE,
     SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT,
-    WINDOW_EX_STYLE, SET_WINDOW_POS_FLAGS,
+    WINDOW_EX_STYLE, WNDCLASS_STYLES, SET_WINDOW_POS_FLAGS,
     WM_ACTIVATE, WM_APP, WM_APPCOMMAND, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA,
     WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
@@ -124,8 +125,10 @@ const TIMER_UI_WAKE: usize = 1;
 const TIMER_SETTLE: usize = 9;
 /// Keeps UI frames going inside the modal loops of a resize/move drag or the system menu (only while one runs).
 const TIMER_MODAL_FRAME: usize = 2;
-/// One-shot: write settings.json 1 s after the last volume/mute change (a slider drag sends many).
+/// One-shot: write settings.json 1 s after the last change.
 const TIMER_SETTINGS_SAVE: usize = 3;
+/// One-shot: write volumes.json 1 s after the last per-video volume drag.
+const TIMER_VOLUME_SAVE: usize = 4;
 
 const MIN_WIDTH_DIP: f32 = 480.0;
 const MIN_HEIGHT_DIP: f32 = 270.0;
@@ -200,6 +203,7 @@ struct App {
     keymap: Keymap,
     settings_store: SettingsStore,
     resume_store: ResumeStore,
+    volume_store: VolumeStore,
     periodic_saver: PeriodicSaver,
     playlist: FolderPlaylist,
     playlist_orders: PlaylistOrderStore,
@@ -252,7 +256,11 @@ struct App {
     /// Lines the UI draws: bottom, top.
     sub_text: [String; 2],
     modal_depth: u32,
+    in_sizemove: bool,
+    pending_resize: Option<(u32, u32)>,
+    last_live_resize: f64,
     settings_dirty: bool,
+    volume_dirty: bool,
     pending_commands: VecDeque<Command>,
     ole_drop_registered: bool,
 }
@@ -306,6 +314,29 @@ impl App {
         if let Ok(Some(bytes)) = self.resume_store.take_dirty_bytes() {
             disk_job(DiskJob::Write(self.resume_store.path().to_path_buf(), bytes));
         }
+    }
+
+    fn save_volumes_now(&mut self) {
+        if let Ok(Some(bytes)) = self.volume_store.take_dirty_bytes() {
+            disk_job(DiskJob::Write(self.volume_store.path().to_path_buf(), bytes));
+        }
+    }
+
+    fn schedule_volume_save(&mut self) {
+        self.volume_dirty = true;
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_VOLUME_SAVE, 1000, None);
+        }
+    }
+
+    fn flush_volumes(&mut self) {
+        if self.volume_dirty {
+            self.volume_dirty = false;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_VOLUME_SAVE);
+            }
+        }
+        self.save_volumes_now();
     }
 
     fn dpi(&self) -> f32 {
@@ -664,6 +695,7 @@ impl App {
 
         if !from_after_update {
             self.save_current_resume(true);
+            self.flush_volumes();
         }
 
         if let Some(parent) = path.parent() {
@@ -704,6 +736,14 @@ impl App {
         self.state.sub_delay = 0.0;
         self.state.sub_delay_top = 0.0;
         self.state.paused = start_paused;
+        let target_vol = self
+            .volume_store
+            .lookup(&path)
+            .unwrap_or_else(|| self.settings_store.get().volume);
+        self.state.volume = target_vol;
+        if let Some(ref mut engine) = self.engine {
+            engine.set_volume(target_vol);
+        }
 
         if self.playlist.is_scanned() && self.playlist.same_folder(&path) {
             let _ = self.playlist.set_current(&path);
@@ -779,7 +819,15 @@ impl App {
         self.pending_audio.clear();
         self.sub_text = Default::default();
         self.save_current_resume(true);
+        self.flush_volumes();
+        let default_vol = self.settings_store.get().volume;
+        self.state.volume = default_vol;
+        self.state.video_zoom = 1.0;
+        self.state.video_scale_x = 1.0;
+        self.state.video_scale_y = 1.0;
         if let Some(ref mut engine) = self.engine {
+            engine.set_volume(default_vol);
+            engine.set_video_transform(1.0, 1.0, 1.0);
             engine.stop();
         }
         self.current_file = None;
@@ -1650,6 +1698,7 @@ impl App {
         self.notify_state_changed();
 
         self.flush_settings();
+        self.flush_volumes();
         self.save_current_resume(true);
         self.save_window_bounds();
 
@@ -2361,7 +2410,46 @@ impl App {
         }
     }
 
+    fn queue_live_resize(&mut self, width_px: u32, height_px: u32) {
+        if width_px == 0 || height_px == 0 || unsafe { IsIconic(self.hwnd).as_bool() } {
+            return;
+        }
+        if !self.state.fullscreen && unsafe { !IsZoomed(self.hwnd).as_bool() } {
+            let mut rc = RECT::default();
+            if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_ok() {
+                self.last_normal_rect = rc;
+            }
+        }
+        self.pending_resize = Some((width_px, height_px));
+        if self.can_step_live_resize() {
+            self.flush_live_resize(false);
+        }
+    }
+
+    fn can_step_live_resize(&mut self) -> bool {
+        if let Some(ref mut host) = self.ui_host {
+            if host.frame_wait_handle().is_some() {
+                return host.try_take_frame_token();
+            }
+        }
+        self.clock.now_secs() - self.last_live_resize >= 0.015
+    }
+
+    fn flush_live_resize(&mut self, final_step: bool) {
+        if let Some((w, h)) = self.pending_resize.take() {
+            self.last_live_resize = self.clock.now_secs();
+            self.apply_resize(w, h, final_step);
+        } else if final_step {
+            self.sync_sub_margin();
+        }
+    }
+
     fn on_resize(&mut self, width_px: u32, height_px: u32) {
+        self.pending_resize = None;
+        self.apply_resize(width_px, height_px, true);
+    }
+
+    fn apply_resize(&mut self, width_px: u32, height_px: u32, sync_subs: bool) {
         // A minimized window keeps its last picture and size, so it comes back at once.
         if width_px == 0 || height_px == 0 || unsafe { IsIconic(self.hwnd).as_bool() } {
             return;
@@ -2374,7 +2462,15 @@ impl App {
             .is_some_and(|h| h.size_px() == (width_px, height_px) && (h.width_dip() - width_px as f32 * 96.0 / dpi).abs() < 0.01);
         if !same {
             unsafe {
-                let _ = MoveWindow(self.video_hwnd, 0, 0, width_px as i32, height_px as i32, false);
+                let _ = SetWindowPos(
+                    self.video_hwnd,
+                    None,
+                    0,
+                    0,
+                    width_px as i32,
+                    height_px as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOREDRAW | SWP_NOCOPYBITS,
+                );
             }
         }
         if let Some(ref mut host) = self.ui_host {
@@ -2382,7 +2478,7 @@ impl App {
                 self.rebuild_ui_host();
             }
         }
-        if !same {
+        if !same && sync_subs {
             self.sync_sub_margin();
         }
 
@@ -2814,8 +2910,13 @@ impl App {
             Command::SetVolume { volume } => {
                 let v = clamp_volume(volume);
                 self.state.volume = v;
-                self.settings_store.get_mut().volume = v;
-                self.schedule_settings_save();
+                if let Some(ref path) = self.current_file {
+                    let def = self.settings_store.get().volume;
+                    self.volume_store.record(path, v, def);
+                    if self.volume_store.is_dirty() {
+                        self.schedule_volume_save();
+                    }
+                }
                 if let Some(ref mut eng) = self.engine {
                     eng.set_volume(v);
                 }
@@ -2824,8 +2925,13 @@ impl App {
             Command::AdjustVolume { delta } => {
                 let v = clamp_volume(self.state.volume + delta);
                 self.state.volume = v;
-                self.settings_store.get_mut().volume = v;
-                self.schedule_settings_save();
+                if let Some(ref path) = self.current_file {
+                    let def = self.settings_store.get().volume;
+                    self.volume_store.record(path, v, def);
+                    if self.volume_store.is_dirty() {
+                        self.schedule_volume_save();
+                    }
+                }
                 if let Some(ref mut eng) = self.engine {
                     eng.set_volume(v);
                 }
@@ -3093,6 +3199,22 @@ impl App {
                     }
                 }
             }
+            Command::SetVideoTransform {
+                zoom,
+                scale_x,
+                scale_y,
+            } => {
+                let z = clamp_video_scale(zoom);
+                let sx = clamp_video_scale(scale_x);
+                let sy = clamp_video_scale(scale_y);
+                self.state.video_zoom = z;
+                self.state.video_scale_x = sx;
+                self.state.video_scale_y = sy;
+                if let Some(ref mut eng) = self.engine {
+                    eng.set_video_transform(z, sx, sy);
+                }
+                self.notify_state_changed();
+            }
             // Handled outside RefCell borrow by `drain_pending_commands`.
             Command::OpenDialog
             | Command::AddSubDialog
@@ -3104,13 +3226,26 @@ impl App {
     }
 
     fn apply_updated_settings(&mut self, next: Settings) {
+        let old_default_vol = self.settings_store.get().volume;
         self.settings_store.replace(next);
         self.save_settings_now();
         let saved = self.settings_store.get().clone();
 
         self.state.theme = saved.theme_id.clone();
-        self.state.volume = saved.volume;
         self.state.muted = saved.muted;
+        let default_vol_changed = (old_default_vol - saved.volume).abs() >= 0.5;
+        if default_vol_changed {
+            let has_override = self
+                .current_file
+                .as_deref()
+                .is_some_and(|p| self.volume_store.lookup(p).is_some());
+            if !has_override {
+                self.state.volume = saved.volume;
+                if let Some(ref mut eng) = self.engine {
+                    eng.set_volume(saved.volume);
+                }
+            }
+        }
         self.apply_always_on_top(saved.always_on_top);
         if let Some(ref mut eng) = self.engine {
             eng.apply_settings(&saved);
@@ -3158,6 +3293,7 @@ pub fn run(
 
     let settings_store = SettingsStore::load_from_dir(&data_root);
     let resume_store = ResumeStore::load_from_dir(&data_root);
+    let volume_store = VolumeStore::load_from_dir(&data_root);
     let playlist_orders = PlaylistOrderStore::load_from_dir(&data_root);
 
     let bounds_override = after_state.as_ref().and_then(|a| {
@@ -3295,6 +3431,7 @@ pub fn run(
         keymap: Keymap::default_keymap(),
         settings_store,
         resume_store,
+        volume_store,
         periodic_saver: PeriodicSaver::default(),
         playlist: FolderPlaylist::default(),
         playlist_orders,
@@ -3338,7 +3475,11 @@ pub fn run(
         downloaded: Default::default(),
         sub_text: Default::default(),
         modal_depth: 0,
+        in_sizemove: false,
+        pending_resize: None,
+        last_live_resize: 0.0,
         settings_dirty: false,
+        volume_dirty: false,
         pending_commands: VecDeque::new(),
         ole_drop_registered: false,
     }));
@@ -3884,7 +4025,9 @@ unsafe extern "system" fn main_wnd_proc(
             }
             let _ = EndPaint(hwnd, &ps);
             if let Ok(mut app) = (*ptr).try_borrow_mut() {
-                app.mark_dirty();
+                if !app.in_sizemove {
+                    app.mark_dirty();
+                }
             }
             LRESULT(0)
         }
@@ -3928,7 +4071,11 @@ unsafe extern "system" fn main_wnd_proc(
                         );
                     }
                 }
-                app.on_resize(w, h);
+                if app.in_sizemove {
+                    app.queue_live_resize(w, h);
+                } else {
+                    app.on_resize(w, h);
+                }
             } else {
                 let _ = PostMessageW(Some(hwnd), WM_APP_RESYNC, WPARAM(0), LPARAM(0));
             }
@@ -4095,7 +4242,15 @@ unsafe extern "system" fn main_wnd_proc(
                 let _ = ScreenToClient(hwnd, &mut pt);
                 let x = app.px_to_dip(pt.x);
                 let y = app.px_to_dip(pt.y);
-                let mods = current_modifiers();
+                let mut mods = current_modifiers();
+                // Windows Precision Touchpad two-finger pinch-to-zoom sets MK_CONTROL (0x0008) in wparam
+                // without depressing the physical Ctrl key.
+                if (wparam.0 & 0x0008) != 0 {
+                    mods.ctrl = true;
+                }
+                if (wparam.0 & 0x0004) != 0 {
+                    mods.shift = true;
+                }
                 app.dispatch_ui_event(UiEvent::Wheel { x, y, delta, mods });
             }
             LRESULT(0)
@@ -4211,9 +4366,19 @@ unsafe extern "system" fn main_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            if wparam.0 == TIMER_VOLUME_SAVE {
+                if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                    app.flush_volumes();
+                }
+                return LRESULT(0);
+            }
             if wparam.0 == TIMER_MODAL_FRAME {
                 if let Ok(mut app) = (*ptr).try_borrow_mut() {
-                    if app.dirty || app.last_paint.animating {
+                    if app.pending_resize.is_some() {
+                        if app.can_step_live_resize() {
+                            app.flush_live_resize(false);
+                        }
+                    } else if (app.dirty || app.last_paint.animating) && app.can_step_live_resize() {
                         app.paint_now(false);
                     }
                 }
@@ -4224,9 +4389,14 @@ unsafe extern "system" fn main_wnd_proc(
 
         WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => {
             if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                if msg == WM_ENTERSIZEMOVE {
+                    app.in_sizemove = true;
+                    app.pending_resize = None;
+                }
                 app.modal_depth += 1;
                 if app.modal_depth == 1 {
-                    let _ = SetTimer(Some(hwnd), TIMER_MODAL_FRAME, 16, None);
+                    // 8 ms tick gated by DXGI frame-latency token tracks 60-144 Hz smoothly without stalling ResizeBuffers.
+                    let _ = SetTimer(Some(hwnd), TIMER_MODAL_FRAME, 8, None);
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -4234,6 +4404,10 @@ unsafe extern "system" fn main_wnd_proc(
 
         WM_EXITSIZEMOVE | WM_EXITMENULOOP => {
             if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                if msg == WM_EXITSIZEMOVE {
+                    app.in_sizemove = false;
+                    app.flush_live_resize(true);
+                }
                 app.modal_depth = app.modal_depth.saturating_sub(1);
                 if app.modal_depth == 0 {
                     let _ = KillTimer(Some(hwnd), TIMER_MODAL_FRAME);
@@ -4335,6 +4509,7 @@ unsafe extern "system" fn main_wnd_proc(
                     app.save_current_resume(true);
                     app.save_window_bounds();
                     app.flush_settings();
+                    app.flush_volumes();
                 }
                 finish_disk_writes();
             }
@@ -4345,6 +4520,7 @@ unsafe extern "system" fn main_wnd_proc(
             if let Ok(mut app) = (*ptr).try_borrow_mut() {
                 app.subs.cancel_all();
                 app.flush_settings();
+                app.flush_volumes();
                 app.save_current_resume(true);
                 app.save_window_bounds();
                 app.maybe_launch_ready_update_on_close();
@@ -4405,7 +4581,7 @@ fn register_window_classes(hinstance: HINSTANCE, cursor: HCURSOR, brush: HBRUSH)
     let main_w = to_wide_null(MAIN_WINDOW_CLASS);
     let main_wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(main_wnd_proc),
         hInstance: hinstance,
         hCursor: cursor,
@@ -4421,7 +4597,7 @@ fn register_window_classes(hinstance: HINSTANCE, cursor: HCURSOR, brush: HBRUSH)
     let vid_w = to_wide_null(VIDEO_WINDOW_CLASS);
     let vid_wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_HREDRAW | CS_VREDRAW,
+        style: WNDCLASS_STYLES(0),
         lpfnWndProc: Some(video_child_wnd_proc),
         hInstance: hinstance,
         hCursor: cursor,

@@ -273,6 +273,11 @@ impl World {
                 Command::ToggleMute => self.st.muted = !self.st.muted,
                 Command::SetMuted { muted } => self.st.muted = muted,
                 Command::SetSpeed { speed } => self.st.speed = speed,
+                Command::SetVideoTransform { zoom, scale_x, scale_y } => {
+                    self.st.video_zoom = zoom;
+                    self.st.video_scale_x = scale_x;
+                    self.st.video_scale_y = scale_y;
+                }
                 Command::AdjustSpeed { delta } => self.st.speed = rust_video_player::clamp_speed(self.st.speed + delta),
                 Command::TogglePause => self.st.paused = !self.st.paused,
                 Command::SetPaused { paused } => self.st.paused = paused,
@@ -587,12 +592,26 @@ fn scenes() -> Vec<(&'static str, fn(&mut Renderer) -> ())> {
                     s.click(Id::Row(ui::G_MORE, 4));
                 }
                 s.run(0.5);
+                if theme == "frost" {
+                    // Default untouched state first.
+                    s.shot("49_fit_frost_default");
+                }
                 s.click(Id::Row(ui::G_FIT, 1));
-                s.run(0.5);
-                assert_eq!(s.w.settings.video_fit, "fill");
-                s.hover(Id::Row(ui::G_FIT, 2));
                 s.run(0.4);
+                assert_eq!(s.w.settings.video_fit, "fill");
+                // Adjust Zoom to ~130% and Width to ~85% so we inspect bipolar fills + Reset pill.
+                s.w.st.video_zoom = 1.30;
+                s.w.st.video_scale_x = 0.85;
+                s.ev(UiEvent::StateChanged);
+                s.run(0.4);
+                s.hover(Id::FitSlider(0));
+                s.run(0.3);
                 s.shot(&format!("49_fit_{}", theme));
+                // Verify one-click Reset restores everything cleanly.
+                s.click(Id::FitReset);
+                s.run(0.3);
+                assert_eq!(s.w.settings.video_fit, "fit");
+                assert_eq!((s.w.st.video_zoom, s.w.st.video_scale_x, s.w.st.video_scale_y), (1.0, 1.0, 1.0));
             }
         }),
         // Wheel over the results, slider and colour clicks: checks, not only pictures.
