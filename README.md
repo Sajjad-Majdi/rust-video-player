@@ -1,16 +1,19 @@
 # Rust Video Player
 
-A small, fast video player for Windows 10 and 11, written in Rust. It draws its own window with Direct2D (no web view)
+A small, fast video and music player for Windows 10 and 11, written in Rust. It draws its own window with Direct2D (no web view)
 and plays with [libmpv](https://mpv.io).
 
 ![Playing with the playlist open](Source%20Code/screenshots/playlist.png)
 
 - Plays mp4, mkv, webm, avi, mov and more: H.264, HEVC, VP9 and AV1, with hardware decoding.
+- Music too: mp3, m4a, flac, ogg, opus, wav, wma and more, on its own page with the cover, the real sound of the song and
+  its lyrics (`.lrc`). One button switches between repeat all, repeat one and shuffle. The media keys of Windows work.
 - The film owns the window. The controls float over it and go away while you watch.
 - Continue watching: the start screen lists your last films, and each one opens where you left it.
 - Subtitle look: size, colour, background, opacity and distance from the edge.
 - Switch between the sound tracks of a film, or play the sound from another file.
-- Picture size: fit, fill, stretch or original size, each shown as a small picture.
+- Picture size: fit, fill, stretch or original size, or pull a small film at its edges to zoom or change only the width or
+  the height.
 - Playlist: the other videos of the folder. Drag to reorder, sort by name, auto play next.
 - Two subtitles at once, one at the bottom and one at the top, each with its own delay. Persian and other
   right-to-left text is drawn correctly, also from old cp1256 files.
