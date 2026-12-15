@@ -195,6 +195,8 @@ pub enum UiEvent {
     DoubleClick { x: f32, y: f32, button: MouseButton },
     /// `delta` in wheel notches (+1.0 = one notch away from the user / up).
     Wheel { x: f32, y: f32, delta: f32, mods: Modifiers },
+    /// Two fingers on a touchpad: how many times farther apart than at the last event.
+    Pinch { ratio: f32 },
     /// Win32 virtual-key code and hardware scan code (physical key), so shortcuts work on any layout.
     Key { vk: u16, scan: u16, mods: Modifiers, repeat: bool },
     /// Files dragged over the window (paths of all dragged files).
@@ -217,6 +219,8 @@ pub enum UiEvent {
 pub struct PaintResult {
     /// Paint again on the next vsync.
     pub animating: bool,
+    /// Something outside the UI (the picture) moves with it: send `UiEvent::Tick` right after this paint.
+    pub tick: bool,
     /// One-shot wake-up at this `now` value (seconds, same clock as `paint(now)`), e.g. idle-hide at +2.5 s.
     pub wake_at: Option<f64>,
     /// Hide the mouse cursor while it is over the client area (idle while playing).

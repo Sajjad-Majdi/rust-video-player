@@ -10,6 +10,7 @@ mod pipe;
 mod registry;
 mod smtc;
 mod subs;
+mod touchpad;
 mod ui;
 mod ui_api;
 mod ui_host;

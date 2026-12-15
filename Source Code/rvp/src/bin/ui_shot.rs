@@ -950,6 +950,11 @@ fn scenes() -> Vec<(&'static str, fn(&mut Renderer) -> ())> {
                 }
                 s.run(0.5);
                 s.shot(&format!("49_fit_{theme}_1_open"));
+                s.click(Id::Row(ui::G_FIT, ui::FIT_MANUAL));
+                s.run(0.1);
+                s.shot(&format!("49_fit_{theme}_1b_turn"));
+                s.run(0.5);
+                s.shot(&format!("49_fit_{theme}_1c_manual"));
                 // The right edge: pointed at, then pulled out.
                 let (x, y) = mid(s.rect(Id::FitGrab(1)));
                 s.move_to(x, y);
@@ -974,25 +979,43 @@ fn scenes() -> Vec<(&'static str, fn(&mut Renderer) -> ())> {
                 s.run(0.8);
                 s.ev(UiEvent::MouseUp { x, y, button: MouseButton::Left, mods: Modifiers::NONE });
                 assert!(s.w.st.video_zoom > 1.1, "{}", s.w.st.video_zoom);
-                s.click(Id::Row(ui::G_FIT, 1));
-                s.run(0.5);
-                assert_eq!(s.w.settings.video_fit, "fill");
-                s.shot(&format!("49_fit_{theme}_5_fill"));
-                // With the keys, from the preset on: down to the width, one step less.
+                // With the keys: down to the width, one step less.
                 let width = s.w.st.video_scale_x;
                 s.move_to(2.0, h * 0.5);
-                for _ in 0..4 {
+                for _ in 0..3 {
                     s.key(0x28, 0xE050, Modifiers::NONE);
                 }
                 s.key(0x25, 0xE04B, Modifiers::NONE);
                 s.run(0.4);
                 assert!(s.w.st.video_scale_x < width, "the arrow keys reach the width");
-                s.shot(&format!("49_fit_{theme}_6_keys"));
-                s.click(Id::FitReset);
-                s.run(0.4);
-                assert_eq!(s.w.settings.video_fit, "fit");
+                s.shot(&format!("49_fit_{theme}_5_keys"));
+                // Back to the presets: the button tells what was changed, a preset ends it.
+                s.click(Id::MoreBack);
+                s.run(0.5);
+                s.hover(Id::Row(ui::G_FIT, ui::FIT_MANUAL));
+                s.run(0.3);
+                s.shot(&format!("49_fit_{theme}_6_changed"));
+                s.click(Id::Row(ui::G_FIT, 1));
+                s.run(0.5);
+                assert_eq!(s.w.settings.video_fit, "fill");
                 assert_eq!((s.w.st.video_zoom, s.w.st.video_scale_x, s.w.st.video_scale_y), (1.0, 1.0, 1.0));
+                s.shot(&format!("49_fit_{theme}_7_fill"));
             }
+        }),
+        ("50_zoom_wheel", |r| {
+            let mut s = Sim::new(r, 1280.0, 720.0);
+            s.theme("midnight");
+            s.w.movie();
+            s.run(1.0);
+            for _ in 0..3 {
+                s.ev(UiEvent::Wheel { x: 500.0, y: 300.0, delta: -1.0, mods: Modifiers::CTRL });
+                s.run(0.05);
+            }
+            let mid = s.w.st.video_zoom;
+            s.run(0.1);
+            s.shot_crop("50_zoom_pill", Some(R::new(440.0, 40.0, 400.0, 60.0)));
+            s.run(1.0);
+            assert!(mid > s.w.st.video_zoom && (s.w.st.video_zoom - (-0.15f64).exp()).abs() < 1e-3, "{mid} {}", s.w.st.video_zoom);
         }),
         // Wheel over the results, slider and colour clicks: checks, not only pictures.
         ("48_touch", |r| {
@@ -1132,7 +1155,7 @@ fn scenes() -> Vec<(&'static str, fn(&mut Renderer) -> ())> {
                 s.w.update = ui_api::UpdateView {
                     phase: ui_api::UpdatePhase::Available,
                     version: "0.3.0".into(),
-                    notes: vec!["Faster start".into(), "Two subtitles can be moved on their own, also with the keyboard".into()],
+                    notes: ["Music player with covers and lyrics", "Smooth zoom by pinch or Ctrl+wheel", "New picture size panel and speed slider", "Each video keeps its size, speed, volume"].map(String::from).to_vec(),
                     size: 612 * 1024,
                 };
                 s.w.movie();
@@ -1169,9 +1192,48 @@ fn scenes() -> Vec<(&'static str, fn(&mut Renderer) -> ())> {
             s.w.movie();
             s.w.st.speed = 1.25;
             s.run(1.0);
+            s.shot_crop("07_speed_a_closed", Some(R::new(840.0, 600.0, 440.0, 120.0)));
+            s.hover(Id::SpeedBtn);
+            s.run(0.1);
+            s.shot_crop("07_speed_b_opening", Some(R::new(840.0, 600.0, 440.0, 120.0)));
+            s.run(1.0);
+            s.shot_crop("07_speed_c_open", Some(R::new(840.0, 600.0, 440.0, 120.0)));
+            let t = s.rect(Id::SpeedSlider);
+            let (x0, x1, y) = (t.x + 12.0, t.r() - 10.0, t.cy());
+            s.move_to(x1, y);
+            s.ev(UiEvent::MouseDown { x: x1, y, button: MouseButton::Left, mods: Modifiers::NONE });
+            s.run(0.2);
+            assert_eq!(s.w.st.speed, 2.0);
+            s.shot_crop("07_speed_d_fast", Some(R::new(840.0, 600.0, 440.0, 120.0)));
+            s.move_to(x0 + (x1 - x0) * 0.2, y + 60.0);
+            s.run(0.3);
+            assert!(s.w.st.speed < 0.75, "{}", s.w.st.speed);
+            s.shot_crop("07_speed_e_slow", Some(R::new(840.0, 600.0, 440.0, 120.0)));
+            s.ev(UiEvent::MouseUp { x: x0, y: y - 200.0, button: MouseButton::Left, mods: Modifiers::NONE });
+            s.move_to(x0, y - 200.0);
+            s.run(1.0);
+            s.shot_crop("07_speed_f_closed", Some(R::new(840.0, 600.0, 440.0, 120.0)));
+            assert!(s.ui.rect_of(Id::SpeedSlider).is_none());
             s.click(Id::SpeedBtn);
-            s.run(0.6);
-            s.shot("07_popup_speed_midnight");
+            s.run(0.3);
+            assert_eq!(s.w.st.speed, 1.0);
+            // The smallest window that has the button: the time makes way.
+            let mut s = Sim::new(r, 610.0, 400.0);
+            s.w.movie();
+            s.run(1.0);
+            s.shot("07_speed_g_small");
+            s.hover(Id::SpeedBtn);
+            s.run(0.8);
+            s.shot("07_speed_h_small_open");
+            s.hover(Id::VolIcon);
+            s.run(1.0);
+            s.shot("07_speed_i_small_volume");
+            let mut s = Sim::new(r, 480.0, 560.0);
+            s.w.song(0, true);
+            s.run(1.0);
+            s.hover(Id::SpeedBtn);
+            s.run(0.8);
+            s.shot("07_speed_j_music");
         }),
         ("09_file_menu", |r| {
             let mut s = Sim::new(r, 1280.0, 720.0);
@@ -1229,9 +1291,11 @@ fn scenes() -> Vec<(&'static str, fn(&mut Renderer) -> ())> {
             s.click(Id::MoreBtn);
             s.run(0.6);
             s.shot("13b_narrow_560_more");
-            s.click(Id::Row(ui::G_MORE, 2));
-            s.run(0.6);
-            s.shot("13c_narrow_560_more_speed_page");
+            let t = s.rect(Id::SpeedRow);
+            s.click_at(t.r() - 30.0, t.cy());
+            s.run(0.4);
+            assert!(s.w.st.speed > 1.5 && s.ui.rect_of(Id::SpeedRow).is_some(), "{}", s.w.st.speed);
+            s.shot("13c_narrow_560_more_speed");
         }),
         ("14_error_card", |r| {
             let mut s = Sim::new(r, 1280.0, 720.0);

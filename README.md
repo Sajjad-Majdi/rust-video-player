@@ -1,4 +1,4 @@
-# Rust Video Player
+# RPlayer
 
 A small, fast video and music player for Windows 10 and 11, written in Rust. It draws its own window with Direct2D (no web view)
 and plays with [libmpv](https://mpv.io).
@@ -14,6 +14,8 @@ and plays with [libmpv](https://mpv.io).
 - Switch between the sound tracks of a film, or play the sound from another file.
 - Picture size: fit, fill, stretch or original size, or pull a small film at its edges to zoom or change only the width or
   the height.
+- Smooth zoom with a pinch on the touchpad or Ctrl+wheel, and a speed slider in the bar. Each video keeps its own picture
+  size, speed and volume.
 - Playlist: the other videos of the folder. Drag to reorder, sort by name, auto play next.
 - Two subtitles at once, one at the bottom and one at the top, each with its own delay. Persian and other
   right-to-left text is drawn correctly, also from old cp1256 files.
@@ -27,14 +29,9 @@ and plays with [libmpv](https://mpv.io).
 
 ## Download
 
-New here? Install the [full setup of 1.0.0](../../releases/download/v1.0.0/RustVideoPlayer-1.0.0-setup.exe). It brings the
-video engine, and the player then offers the small update to the newest version. A new full setup comes out only when the
-engine changes. All files are on the [Releases](../../releases) page:
-
-| File | What it is |
-|---|---|
-| `RustVideoPlayer-<version>-setup.exe` | The installer, with the video engine (about 35 MB) |
-| `RustVideoPlayer-<version>-update.exe` | Only for an installed copy: the player without the engine (under 1 MB). The built-in update uses it |
+Get `RPlayer-<version>-setup.exe` (under 1 MB) from the [newest release](../../releases/latest). It is the installer and
+the update at the same time. A first install also downloads the video engine once (`rvp-engine-20261210.exe`, about 34 MB);
+updates leave the engine alone while it stays the same.
 
 The files are not code-signed, so Windows SmartScreen may warn on the first start ("More info" > "Run anyway").
 
@@ -43,7 +40,7 @@ The files are not code-signed, so Windows SmartScreen may warn on the first star
 - **Install:** run the setup. It installs for the current user only, in `%LOCALAPPDATA%\Programs\Rust Video Player`, and
   needs no administrator rights. It adds a Start menu shortcut and an entry in "Open with". Your default player is not
   changed.
-- **Uninstall:** Settings > Apps > Installed apps > Rust Video Player. Your settings and resume points in
+- **Uninstall:** Settings > Apps > Installed apps > RPlayer. Your settings and resume points in
   `%APPDATA%\Rust Video Player` are kept; delete that folder to remove them too.
 - **Updates:** when a new version is out, a small round button shows beside the pin. Nothing is installed until you
   press it. The film comes back at the same second.
@@ -54,10 +51,11 @@ The files are not code-signed, so Windows SmartScreen may warn on the first star
 |---|---|
 | Space or K | Play / pause |
 | Left, Right | 5 seconds back / forward |
-| Up, Down or the wheel | Volume (up to 150 %) |
+| Up, Down or the wheel | Volume (up to 200 %) |
 | Enter, F11 or double click | Full screen |
 | N, P | Next / previous file |
 | `[`, `]` | Slower / faster |
+| Pinch or Ctrl+wheel | Zoom the picture |
 | M | Mute |
 | T | Always on top |
 | Ctrl+O | Open |

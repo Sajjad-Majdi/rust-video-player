@@ -1,6 +1,7 @@
 pub mod align;
 pub mod command;
 pub mod keymap;
+pub mod looks;
 pub mod lrc;
 pub mod music;
 pub mod paths;

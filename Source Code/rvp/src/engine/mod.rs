@@ -153,6 +153,13 @@ pub struct MpvEngine {
     video_zoom: f64,
     video_scale_x: f64,
     video_scale_y: f64,
+    applied_zoom: f64,
+    /// keepaspect, panscan, video-unscaled as mpv has them.
+    applied_props: (bool, f64, &'static str),
+    /// Shape of the window.
+    view: f64,
+    /// "Stretch" with a size changed by hand.
+    stretch_free: bool,
     applied_scale_x: f64,
     applied_scale_y: f64,
     ambient_wanted: bool,
@@ -247,6 +254,10 @@ impl MpvEngine {
             video_zoom: 1.0,
             video_scale_x: 1.0,
             video_scale_y: 1.0,
+            applied_zoom: 0.0,
+            applied_props: if ambient_active { (false, 0.0, "no") } else { fit_mode.mpv_props() },
+            view: 16.0 / 9.0,
+            stretch_free: false,
             applied_scale_x: 1.0,
             applied_scale_y: 1.0,
             ambient_wanted,
@@ -758,15 +769,36 @@ impl MpvEngine {
         let mode = self.fit_mode;
         let ambient = self.ambient_wanted;
         self.apply_video_presentation(mode, ambient);
-        let eff_x = (z * sx * 1000.0).round() / 1000.0;
-        let eff_y = (z * sy * 1000.0).round() / 1000.0;
-        if (eff_x - self.applied_scale_x).abs() >= 0.0005 {
-            self.applied_scale_x = eff_x;
-            let _ = self.set_property_double_async("video-scale-x", eff_x);
+    }
+
+    /// Shape of the window (width / height).
+    pub fn set_view(&mut self, width_px: u32, height_px: u32) {
+        self.view = width_px.max(1) as f64 / height_px.max(1) as f64;
+        if self.stretch_free {
+            self.send_scales();
         }
-        if (eff_y - self.applied_scale_y).abs() >= 0.0005 {
-            self.applied_scale_y = eff_y;
-            let _ = self.set_property_double_async("video-scale-y", eff_y);
+    }
+
+    /// Size, width and height to mpv, as far as they changed.
+    fn send_scales(&mut self) {
+        let mut changed = Vec::new();
+        let (bx, by) = match self.combined_video_size() {
+            Some(v) if self.stretch_free => stretch_base(v.width as f64 / v.height.max(1) as f64, self.view),
+            _ => (1.0, 1.0),
+        };
+        // The size is one property, so no frame can show the new width with the old height.
+        for (prop, v, at) in [
+            ("video-zoom", self.video_zoom.log2(), &mut self.applied_zoom),
+            ("video-scale-x", self.video_scale_x * bx, &mut self.applied_scale_x),
+            ("video-scale-y", self.video_scale_y * by, &mut self.applied_scale_y),
+        ] {
+            if (v - *at).abs() >= 5e-5 {
+                *at = v;
+                changed.push((prop, v));
+            }
+        }
+        for (prop, v) in changed {
+            let _ = self.set_property_double_async(prop, v);
         }
     }
 
@@ -784,20 +816,26 @@ impl MpvEngine {
             && !self.has_custom_scale()
             && self.ambient_shader_path.is_some();
 
-        if self.fit_mode == mode && self.ambient_wanted == ambient_wanted && self.ambient_active == want_ambient {
-            return;
+        // mpv knows no size while it stretches (keepaspect off). With a size of our own the stretching is part of the
+        // scales, and these are set while mpv does not use them, so the switch is not seen.
+        let free = mode == VideoFitMode::Stretch && [self.video_zoom, self.video_scale_x, self.video_scale_y].iter().any(|v| (v - 1.0).abs() > 1e-4);
+        let left_free = self.stretch_free && !free;
+        self.stretch_free = free;
+        if !left_free {
+            self.send_scales();
         }
-
-        let old_props = if self.ambient_active {
-            (false, 0.0, "no")
-        } else {
-            self.fit_mode.mpv_props()
-        };
+        let old_props = self.applied_props;
         let new_props = if want_ambient {
             (false, 0.0, "no")
+        } else if free {
+            (true, 0.0, "no")
         } else {
             mode.mpv_props()
         };
+        if self.fit_mode == mode && self.ambient_wanted == ambient_wanted && self.ambient_active == want_ambient && old_props == new_props {
+            return;
+        }
+        self.applied_props = new_props;
         let (old_ka, old_ps, old_unscaled) = old_props;
         let (new_ka, new_ps, new_unscaled) = new_props;
 
@@ -838,6 +876,9 @@ impl MpvEngine {
         self.fit_mode = mode;
         self.ambient_wanted = ambient_wanted;
         self.ambient_active = want_ambient;
+        if left_free {
+            self.send_scales();
+        }
     }
 
     /// Keep subtitles above the UI control bar by updating `sub-margin-y`.
@@ -1065,6 +1106,9 @@ impl MpvEngine {
                     return None;
                 }
                 self.video_w = read_prop_i64(prop).and_then(|v| u32::try_from(v).ok());
+                if self.stretch_free {
+                    self.send_scales();
+                }
                 Some(EngineEvent::VideoSize(self.combined_video_size()))
             }
             PROP_VIDEO_HEIGHT => {
@@ -1072,6 +1116,9 @@ impl MpvEngine {
                     return None;
                 }
                 self.video_h = read_prop_i64(prop).and_then(|v| u32::try_from(v).ok());
+                if self.stretch_free {
+                    self.send_scales();
+                }
                 Some(EngineEvent::VideoSize(self.combined_video_size()))
             }
             PROP_VIDEO_ROTATE => {
@@ -1351,6 +1398,12 @@ impl Drop for MpvEngine {
             self.handle = ptr::null_mut();
         }
     }
+}
+
+/// Width and height that make a film of shape `film`, fitted into a window of shape `view`, fill it.
+fn stretch_base(film: f64, view: f64) -> (f64, f64) {
+    let r = film / view.max(1e-3);
+    if r > 1.0 { (1.0, r) } else { (1.0 / r.max(1e-3), 1.0) }
 }
 
 /// Native mpv picture-fit modes matching `VIDEO_FITS` ("fit", "fill", "stretch", "original").
@@ -1845,6 +1898,9 @@ mod tests {
 
     #[test]
     fn video_fit_modes_map_to_native_mpv_properties() {
+        let (x, y) = super::stretch_base(2.4, 1.6);
+        assert!(x == 1.0 && (y - 1.5).abs() < 1e-9);
+        assert_eq!(super::stretch_base(1.0, 2.0), (2.0, 1.0));
         assert_eq!(VideoFitMode::from_setting("fit").mpv_props(), (true, 0.0, "no"));
         assert_eq!(VideoFitMode::from_setting("fill").mpv_props(), (true, 1.0, "no"));
         assert_eq!(VideoFitMode::from_setting("stretch").mpv_props(), (false, 0.0, "no"));

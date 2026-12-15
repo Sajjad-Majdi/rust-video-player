@@ -11,7 +11,7 @@ pub const VOLUME_STEP: f64 = 5.0;
 
 pub const MIN_SPEED: f64 = 0.25;
 pub const MAX_SPEED: f64 = 4.0;
-pub const SPEED_STEP: f64 = 0.25;
+pub const SPEED_STEP: f64 = 0.1;
 
 pub const MIN_VIDEO_SCALE: f64 = 0.5;
 pub const MAX_VIDEO_SCALE: f64 = 2.0;
@@ -174,12 +174,12 @@ pub fn clamp_speed(s: f64) -> f64 {
     (s.clamp(MIN_SPEED, MAX_SPEED) * 100.0).round() / 100.0
 }
 
-/// Clamp a video zoom or axis scale factor into `[0.5, 2.0]` (50%..=200%), rounded to whole percent.
+/// Clamp a video zoom or axis scale factor into `[0.5, 2.0]` (50%..=200%). Finer than a pixel, so that it can move without steps.
 pub fn clamp_video_scale(v: f64) -> f64 {
     if !v.is_finite() {
         return 1.0;
     }
-    (v.clamp(MIN_VIDEO_SCALE, MAX_VIDEO_SCALE) * 100.0).round() / 100.0
+    (v.clamp(MIN_VIDEO_SCALE, MAX_VIDEO_SCALE) * 1e4).round() / 1e4
 }
 
 #[cfg(test)]

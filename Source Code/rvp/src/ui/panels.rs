@@ -1,4 +1,4 @@
-//! Popups (Speed, Audio & subtitles, File menu, More) and the Settings sheet.
+//! Popups (Picture size, Audio & subtitles, File menu, More) and the Settings sheet.
 
 use super::anim::{ease, Clock, Ease};
 use super::draw::{keycap, sheet_rect, tw};
@@ -45,11 +45,15 @@ pub(super) enum RowKind {
     Get,
     /// "Audio" with the button for a sound file.
     AudioHead,
-    /// Picture size: the presets, the film to pull, the steps; or all of it side by side (true = with a way back).
+    /// Speed slider.
+    Speed,
+    /// Picture size: the presets, the button for the hand (true = with a way back beside it); then the film to pull and
+    /// the steps, or both side by side.
     Fits(super::fit::Spec),
+    FitManual(super::fit::Spec, bool),
     FitPad(super::fit::Spec),
     FitSteps(super::fit::Spec),
-    FitFlat(super::fit::Spec, bool),
+    FitFlat(super::fit::Spec),
 }
 
 #[derive(Clone)]
@@ -70,10 +74,11 @@ impl RowSpec {
             RowKind::LangHead(..) => 34.0,
             RowKind::Get => 50.0,
             RowKind::Fits(..) => super::fit::TILES_H,
+            RowKind::FitManual(..) => super::fit::MANUAL_H,
             RowKind::FitPad(..) => super::fit::PAD_H,
             RowKind::FitSteps(..) => super::fit::STEPS_H,
             RowKind::FitFlat(..) => super::fit::FLAT_H,
-            RowKind::Delay | RowKind::Slot | RowKind::AudioHead | RowKind::Progress(_) => DELAY_H,
+            RowKind::Delay | RowKind::Speed | RowKind::Slot | RowKind::AudioHead | RowKind::Progress(_) => DELAY_H,
             RowKind::Note(..) | RowKind::Hit { .. } => super::lists::HIT_H,
             _ => ROW_H,
         }
@@ -121,14 +126,6 @@ fn audio_detail(codec: Option<&str>, ch: Option<u32>, title: &str, label: &str) 
 }
 
 impl S {
-    fn speed_rows(&self, st: &PlayerState) -> Vec<RowSpec> {
-        SPEEDS
-            .iter()
-            .enumerate()
-            .map(|(i, v)| row(Id::Row(G_SPEED, i as u16), fmt_speed(*v), if *v == 1.0 { "Normal" } else { "" }, (st.speed - v).abs() < 0.01, RowKind::Pick))
-            .collect()
-    }
-
     /// Tracks and tools for the place (bottom or top) chosen in the first row.
     fn sub_rows(&self, st: &PlayerState, data: &UiData) -> Vec<RowSpec> {
         let top = self.sub_slot == SubSlot::Top;
@@ -191,12 +188,8 @@ impl S {
 
     fn more_rows(&self, st: &PlayerState, data: &UiData, page: u8) -> Vec<RowSpec> {
         match page {
-            1 => {
-                let mut v = vec![row(Id::MoreBack, "Speed", "", false, RowKind::Back)];
-                v.extend(self.speed_rows(st));
-                v
-            }
             2 => self.fit_rows(st, data, true),
+            3 => self.fit_hand_rows(st, data),
             _ => {
                 let eq_w = self.bar_r.w + 24.0;
                 let mut v = Vec::new();
@@ -205,7 +198,7 @@ impl S {
                         v.push(row(Id::Row(G_MORE, 3), "Playlist", format!("{}", st.playlist_count), false, RowKind::Nav));
                         v.push(row(Id::Row(G_MORE, 5), st.play_mode.label(), "R", false, RowKind::Mode));
                     }
-                    v.push(row(Id::Row(G_MORE, 2), "Speed", fmt_speed(st.speed), false, RowKind::Nav));
+                    v.push(row(Id::SpeedRow, "Speed", fmt_speed(st.speed), false, RowKind::Speed));
                     return v;
                 }
                 if eq_w < 560.0 {
@@ -219,7 +212,7 @@ impl S {
                 }
                 v.push(row(Id::Row(G_MORE, 4), "Picture size", super::fit::NAMES[fit_index(data.settings)], false, RowKind::Nav));
                 if eq_w < 600.0 {
-                    v.push(row(Id::Row(G_MORE, 2), "Speed", fmt_speed(st.speed), false, RowKind::Nav));
+                    v.push(row(Id::SpeedRow, "Speed", fmt_speed(st.speed), false, RowKind::Speed));
                 }
                 v
             }
@@ -260,7 +253,7 @@ impl S {
 
         // Columns of rows.
         let cols: Vec<Vec<RowSpec>> = match pop.kind {
-            PopKind::Speed => vec![self.speed_rows(st)],
+            PopKind::Fit if pop.page == 1 => vec![self.fit_hand_rows(st, data)],
             PopKind::Fit => vec![self.fit_rows(st, data, false)],
             PopKind::File => vec![self.file_rows(st)],
             PopKind::More => vec![self.more_rows(st, data, pop.page)],
@@ -272,12 +265,9 @@ impl S {
             }
         };
         let col_w: f32 = match pop.kind {
-            PopKind::Speed => 160.0,
             PopKind::File => 250.0,
-            PopKind::Fit if self.fit_flat(false) => super::fit::FLAT_W,
             PopKind::Fit => super::fit::WIDTH,
-            PopKind::More if pop.page == 2 && self.fit_flat(true) => super::fit::FLAT_W + 30.0,
-            PopKind::More => [236.0, 236.0, super::fit::WIDTH][pop.page.min(2) as usize],
+            PopKind::More => if pop.page == 0 { 236.0 } else { super::fit::WIDTH },
             PopKind::Av => [280.0, 430.0, 240.0][pop.page.min(2) as usize],
             PopKind::List => 0.0,
         };
@@ -305,7 +295,6 @@ impl S {
             (PopKind::File, None) => R::new(6.0, 36.0 + 6.0, 0.0, 0.0),
             _ => {
                 let id = match pop.kind {
-                    PopKind::Speed => Id::SpeedBtn,
                     PopKind::Fit => Id::FitBtn,
                     PopKind::Av => Id::AvBtn,
                     _ => Id::MoreBtn,
@@ -345,7 +334,7 @@ impl S {
         p.push_move(0.0, if down { -10.0 } else { 10.0 } * (1.0 - o));
         p.push_scale(0.96 + 0.04 * o, ox, oy);
         // While the film is pulled the panel lets the real one behind it through.
-        let solid = if pop.kind == PopKind::Fit || (pop.kind == PopKind::More && pop.page == 2) { 1.0 - 0.9 * self.fit_ghost.get(c) } else { 1.0 };
+        let solid = if pop.kind == PopKind::Fit || (pop.kind == PopKind::More && pop.page >= 2) { 1.0 - 0.9 * self.fit_ghost.get(c) } else { 1.0 };
         p.push_alpha(solid);
         p.glass_panel(px, py, pw, ph, 16.0, 1.3);
         p.pop_alpha();
@@ -570,14 +559,12 @@ impl S {
     pub(super) fn activate_row(&mut self, id: Id, st: &PlayerState, data: &UiData, now: f64, out: &mut Vec<Command>) {
         let n_sub = st.subtitle_tracks.len();
         match id {
-            Id::Row(G_SPEED, i) => {
-                if let Some(v) = SPEEDS.get(i as usize) {
-                    out.push(Command::SetSpeed { speed: *v });
-                }
-                self.close_popup(now);
+            Id::Row(G_FIT, FIT_MANUAL) => {
+                let page = if self.pop.as_ref().is_some_and(|p| p.kind == PopKind::More) { 3 } else { 1 };
+                self.popup_page(page, 1.0, now);
             }
             // Stays open: the film behind shows what it does.
-            Id::Row(G_FIT, i) => self.update_settings(data, |s| s.video_fit = VIDEO_FITS[(i as usize).min(3)].into(), out),
+            Id::Row(G_FIT, i) => self.choose_fit(i as usize, st, data, out),
             Id::Row(G_AUDIO, i) => {
                 if let Some(t) = st.audio_tracks.get(i as usize) {
                     if !t.selected {
@@ -616,33 +603,15 @@ impl S {
                 }
                 4 => self.popup_page(2, 1.0, now),
                 5 => self.next_mode(st, now, out),
-                _ => {
-                    if let Some(pop) = &mut self.pop {
-                        pop.page = 1;
-                        pop.page_dir = 1.0;
-                        pop.page_tw.snap(0.0);
-                        pop.page_tw.out(1.0, now, 0.22);
-                        pop.scroll = 0.0;
-                        pop.scroll_tw.snap(0.0);
-                        pop.hl = None;
-                        pop.hl_a.snap(0.0);
-                    }
-                }
+                _ => {}
             },
             Id::MoreBack => {
-                let deeper = self.pop.as_ref().map(|p| p.kind == PopKind::Av && p.page == 2).unwrap_or(false);
-                if deeper {
-                    self.popup_page(1, -1.0, now);
-                } else if let Some(pop) = &mut self.pop {
-                    pop.page = 0;
-                    pop.page_dir = -1.0;
-                    pop.page_tw.snap(0.0);
-                    pop.page_tw.out(1.0, now, 0.22);
-                    pop.scroll = 0.0;
-                    pop.scroll_tw.snap(0.0);
-                    pop.hl = None;
-                    pop.hl_a.snap(0.0);
-                }
+                let page = match self.pop.as_ref().map(|p| (p.kind, p.page)) {
+                    Some((PopKind::Av, 2)) => 1,
+                    Some((PopKind::More, 3)) => 2,
+                    _ => 0,
+                };
+                self.popup_page(page, -1.0, now);
             }
             Id::DelayMinus => out.push(Command::AdjustSubDelayIn { slot: self.sub_slot, delta: -0.1 }),
             Id::DelayPlus => out.push(Command::AdjustSubDelayIn { slot: self.sub_slot, delta: 0.1 }),

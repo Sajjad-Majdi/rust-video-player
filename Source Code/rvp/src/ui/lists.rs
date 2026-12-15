@@ -631,8 +631,16 @@ impl S {
                 self.draw_fit_steps(p, c, s, rr, false, live, rows_out);
                 return true;
             }
-            RowKind::FitFlat(s, back) => {
-                self.draw_fit_flat(p, c, s, *back, rr, live, rows_out);
+            RowKind::FitFlat(s) => {
+                self.draw_fit_flat(p, c, s, rr, live, rows_out);
+                return true;
+            }
+            RowKind::FitManual(s, back) => {
+                self.draw_fit_manual(p, c, s, *back, rr, live, rows_out);
+                return true;
+            }
+            RowKind::Speed => {
+                self.draw_speed_row(p, c, r, rr, live, rows_out);
                 return true;
             }
             RowKind::Get => {

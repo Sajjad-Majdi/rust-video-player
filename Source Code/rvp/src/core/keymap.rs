@@ -849,8 +849,8 @@ mod tests {
         assert_eq!(km.resolve_spec("m", &st), Some(Command::ToggleMute));
         assert_eq!(km.resolve_spec("enter", &st), Some(Command::ToggleFullscreen));
         assert_eq!(km.resolve_spec("f", &st), None);
-        assert_eq!(km.resolve_spec("[", &st), Some(Command::AdjustSpeed { delta: -0.25 }));
-        assert_eq!(km.resolve_spec("]", &st), Some(Command::AdjustSpeed { delta: 0.25 }));
+        assert_eq!(km.resolve_spec("[", &st), Some(Command::AdjustSpeed { delta: -0.1 }));
+        assert_eq!(km.resolve_spec("]", &st), Some(Command::AdjustSpeed { delta: 0.1 }));
         assert_eq!(km.resolve_spec("backspace", &st), Some(Command::ResetSpeed));
         assert_eq!(km.resolve_spec("n", &st), Some(Command::Next));
         assert_eq!(km.resolve_spec("pagedown", &st), Some(Command::Next));

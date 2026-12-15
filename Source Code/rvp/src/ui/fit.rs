@@ -1,5 +1,5 @@
-//! Picture size: four presets, a small screen with the film on it that is pulled at its edges, and steps for the size,
-//! the width and the height. The film always stays in the middle; only its size changes.
+//! Picture size. First page: four presets and the way to the second one, where a small screen with the film on it is
+//! pulled at its edges, with steps for the size, the width and the height. The film always stays in the middle.
 
 use super::anim::{Clock, Ease};
 use super::draw::tw;
@@ -7,15 +7,18 @@ use super::gfx::{ic, Xf, P, W_SEMI};
 use super::panels::{row, RowKind, RowSpec};
 use super::theme::{C, WHITE};
 use super::*;
+use rust_video_player::core::settings::VIDEO_FITS;
 
 pub const TILES_H: f32 = 74.0;
 pub const PAD_H: f32 = 160.0;
 pub const STEPS_H: f32 = 60.0;
-/// Everything side by side, for a low window.
+pub const MANUAL_H: f32 = 42.0;
+/// The parts for the hand side by side, for a low window.
 pub const FLAT_H: f32 = 118.0;
 pub const WIDTH: f32 = 320.0;
-pub const FLAT_W: f32 = 436.0;
 const BACK_W: f32 = 30.0;
+/// So many points around a stop the hand may move without moving the film.
+const GRIP: f32 = 4.0;
 /// A held step button: wait, then one percent after the other.
 const HOLD_S: f64 = 0.35;
 const HOLD_STEP_S: f64 = 0.04;
@@ -35,6 +38,12 @@ pub struct Spec {
     film: f32,
     win: f32,
     changed: bool,
+}
+
+impl Spec {
+    pub fn share(&self) -> (f32, f32) {
+        self.share
+    }
 }
 
 /// The film in the hand.
@@ -65,23 +74,24 @@ fn share(preset: usize, film: (f32, f32), win: (f32, f32)) -> (f32, f32) {
 }
 
 /// New value of the pulled axis: the edge follows the pointer, the other side does the same, so nothing moves sideways.
-/// `half` is half of the film at 100 % in points. Holds on to 100 %.
-fn pulled(p: &Pull, x: f32, y: f32, half: (f32, f32)) -> f64 {
+/// `half` is half of the film at 100 % in points. Holds on to 100 % and to the place where an edge of the film meets the
+/// window (`edge`: the width and the height for that).
+fn pulled(p: &Pull, x: f32, y: f32, half: (f32, f32), edge: (f64, f64)) -> f64 {
     let [z, w, h] = p.val.map(|v| v as f32);
     let (dx, dy) = ((x - p.from.0) * p.dir.0, (y - p.from.1) * p.dir.1);
     // A tiny film would jump; it is pulled like one of a usual size.
     let (hw, hh) = (half.0.max(28.0), half.1.max(28.0));
-    let v = match p.axis {
-        0 => z + (dx / (hw * w) + dy / (hh * h)) * 0.5,
-        1 => w + dx / (hw * z),
-        _ => h + dy / (hh * z),
+    let [z0, w0, h0] = p.val;
+    // The value, how far a point of the hand changes it, and where to hold on.
+    let (v, per, stops) = match p.axis {
+        0 => (z + (dx / (hw * w) + dy / (hh * h)) * 0.5, (1.0 / (hw * w) + 1.0 / (hh * h)) * 0.5, vec![1.0, edge.0 / w0, edge.1 / h0]),
+        1 => (w + dx / (hw * z), 1.0 / (hw * z), vec![1.0, edge.0 / z0]),
+        _ => (h + dy / (hh * z), 1.0 / (hh * z), vec![1.0, edge.1 / z0]),
     };
     let v = clamp_video_scale(v as f64);
-    if (v - 1.0).abs() < 0.0301 {
-        1.0
-    } else {
-        v
-    }
+    let hold = (GRIP * per) as f64;
+    let near = stops.into_iter().filter(|s| (0.5..=2.0).contains(s) && (v - s).abs() <= hold);
+    near.min_by(|a, b| (v - a).abs().total_cmp(&(v - b).abs())).map(clamp_video_scale).unwrap_or(v)
 }
 
 impl S {
@@ -95,26 +105,42 @@ impl S {
             share: share(cur, film, win),
             film: film.0 / film.1,
             win: win.0 / win.1,
-            changed: cur != 0 || st.has_custom_video_scale(),
+            changed: st.has_custom_video_scale(),
         }
     }
 
     /// Is the window too low for the board with its parts one under the other?
-    pub(super) fn fit_flat(&self, back: bool) -> bool {
-        self.bar_r.y - 52.0 < TILES_H + PAD_H + STEPS_H + 21.0 + if back { 36.0 } else { 0.0 }
+    pub(super) fn fit_flat(&self) -> bool {
+        self.bar_r.y - 52.0 < 36.0 + PAD_H + STEPS_H + 12.0
     }
 
+    /// `back`: the presets were opened from More.
     pub(super) fn fit_rows(&self, st: &PlayerState, data: &UiData, back: bool) -> Vec<RowSpec> {
         let s = self.fit_spec(st, data);
-        let one = |k: RowKind| row(Id::None, "", "", false, k);
-        if self.fit_flat(back) {
-            return vec![one(RowKind::FitFlat(s, back))];
-        }
-        let mut v = vec![one(RowKind::Fits(s)), one(RowKind::Sep), one(RowKind::FitPad(s)), one(RowKind::FitSteps(s))];
-        if back {
+        // Low window: the way back sits beside the button for the hand.
+        let low = back && self.bar_r.y - 52.0 < 36.0 + TILES_H + MANUAL_H + 12.0;
+        let mut v = vec![row(Id::None, "", "", false, RowKind::Fits(s)), row(Id::Row(G_FIT, FIT_MANUAL), "Manual", "", s.changed, RowKind::FitManual(s, low))];
+        if back && !low {
             v.insert(0, row(Id::MoreBack, "Picture size", "", false, RowKind::Back));
         }
         v
+    }
+
+    pub(super) fn fit_hand_rows(&self, st: &PlayerState, data: &UiData) -> Vec<RowSpec> {
+        let s = self.fit_spec(st, data);
+        let one = |k: RowKind| row(Id::None, "", "", false, k);
+        if self.fit_flat() {
+            return vec![one(RowKind::FitFlat(s))];
+        }
+        vec![row(Id::MoreBack, "Manual", "", false, RowKind::Back), one(RowKind::FitPad(s)), one(RowKind::FitSteps(s))]
+    }
+
+    /// A preset shows the picture exactly its way, so changes by hand end with it.
+    pub(super) fn choose_fit(&mut self, i: usize, st: &PlayerState, data: &UiData, out: &mut Vec<Command>) {
+        self.update_settings(data, |s| s.video_fit = VIDEO_FITS[i.min(3)].into(), out);
+        if st.has_custom_video_scale() {
+            out.push(Command::SetVideoTransform { zoom: 1.0, scale_x: 1.0, scale_y: 1.0 });
+        }
     }
 
     // ------------------------------------------------------------ input
@@ -127,7 +153,7 @@ impl S {
 
     pub(super) fn fit_move(&mut self, x: f32, y: f32, st: &PlayerState, out: &mut Vec<Command>) {
         let (_, _, hw, hh) = self.fit_geom;
-        if let Some((axis, v)) = self.fit_pull.as_ref().map(|d| (d.axis, pulled(d, x, y, (hw, hh)))) {
+        if let Some((axis, v)) = self.fit_pull.as_ref().map(|d| (d.axis, pulled(d, x, y, (hw, hh), self.fit_edge))) {
             self.set_fit_axis(axis, v, st, out);
         }
     }
@@ -143,7 +169,7 @@ impl S {
         let Some(h) = self.fit_held.as_mut().filter(|h| now >= h.next) else { return };
         h.next = now + HOLD_STEP_S;
         let (axis, by) = (h.axis, h.by);
-        let v = self.fit_val(axis, st) + by;
+        let v = ((self.fit_val(axis, st) + by) * 100.0).round() / 100.0;
         self.set_fit_axis(axis, v, st, out);
         self.fit_ghost.out(1.0, now, 0.25);
     }
@@ -154,7 +180,7 @@ impl S {
         }
     }
 
-    fn fit_val(&self, axis: u8, st: &PlayerState) -> f64 {
+    pub(super) fn fit_val(&self, axis: u8, st: &PlayerState) -> f64 {
         [st.video_zoom, st.video_scale_x, st.video_scale_y][axis.min(2) as usize]
     }
 
@@ -165,7 +191,7 @@ impl S {
 
     pub(super) fn set_fit_axis(&mut self, axis: u8, val: f64, st: &PlayerState, out: &mut Vec<Command>) {
         let v = clamp_video_scale(val);
-        if (v - self.fit_val(axis, st)).abs() < 0.005 {
+        if (v - self.fit_val(axis, st)).abs() < 5e-5 {
             return;
         }
         let mut to = [st.video_zoom, st.video_scale_x, st.video_scale_y];
@@ -181,7 +207,7 @@ impl S {
         p.push_alpha(1.0 - 0.8 * self.fit_ghost.at(c.now));
         for i in 0..4u8 {
             let t = R::new(rr.x + i as f32 * w, rr.y, w, rr.h);
-            self.draw_fit_tile(p, c, i, i == s.cur, t);
+            self.draw_fit_tile(p, c, i, i == s.cur && !s.changed, t);
             if live {
                 rows_out.push((Id::Row(G_FIT, i as u16), t.inset(2.0)));
             }
@@ -189,37 +215,77 @@ impl S {
         p.pop_alpha();
     }
 
-    /// Low window: presets, film and steps side by side.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_fit_flat(&mut self, p: &mut P, c: &Clock, s: &Spec, back: bool, rr: R, live: bool, rows_out: &mut Vec<(Id, R)>) {
+    /// Small button under the presets; it shows what was changed by hand.
+    pub(super) fn draw_fit_manual(&mut self, p: &mut P, c: &Clock, s: &Spec, back: bool, rr: R, live: bool, rows_out: &mut Vec<(Id, R)>) {
         let pal = p.pal;
-        let g = 1.0 - 0.8 * self.fit_ghost.at(c.now);
-        let mut x = rr.x;
+        let mut b = R::new(rr.x + 6.0, rr.y + 4.0, rr.w - 12.0, rr.h - 8.0);
         if back {
-            let b = R::new(x, rr.y + 2.0, BACK_W - 4.0, rr.h - 4.0);
-            let (hv, pr) = self.hp(Id::MoreBack, c);
-            p.push_alpha(g);
-            p.fill_rr(b.x, b.y, b.w, b.h, 9.0, pal.t1.with_a(0.05 + 0.05 * hv + 0.04 * pr));
-            p.icon(ic::CHEV_LEFT, b.cx() - 2.0 * hv, b.cy(), 11.0, pal.t2);
-            p.pop_alpha();
+            let r = R::new(b.x, b.y, BACK_W, b.h);
+            self.draw_fit_back(p, c, r);
             if live {
-                rows_out.push((Id::MoreBack, b));
+                rows_out.push((Id::MoreBack, r));
             }
-            x += BACK_W;
+            b = R::new(b.x + BACK_W + 6.0, b.y, b.w - BACK_W - 6.0, b.h);
         }
-        p.push_alpha(g);
-        let (tw_, th) = (66.0, rr.h * 0.5);
-        for i in 0..4u8 {
-            let t = R::new(x + (i % 2) as f32 * tw_, rr.y + (i / 2) as f32 * th, tw_, th);
-            self.draw_fit_tile(p, c, i, i == s.cur, t);
-            if live {
-                rows_out.push((Id::Row(G_FIT, i as u16), t.inset(1.0)));
+        let id = Id::Row(G_FIT, FIT_MANUAL);
+        let (hv, pr) = self.hp(id, c);
+        let on = tw(&mut self.sel, id, if s.changed { 1.0 } else { 0.0 });
+        on.out(if s.changed { 1.0 } else { 0.0 }, c.now, 0.22);
+        let k = on.get(c);
+        let cy = b.cy();
+        p.push_scale(1.0 - 0.03 * pr, b.cx(), cy);
+        p.fill_rr(b.x, b.y, b.w, b.h, 10.0, pal.t1.with_a(0.05 + 0.04 * hv).lerp(pal.accent.with_a(0.14 + 0.06 * hv), k));
+        let col = pal.t2.mix(pal.t1, hv).mix(pal.accent, k);
+        // Two sliders.
+        for (d, at) in [(-3.5, -2.5 - 1.5 * hv), (3.5, 2.5 + 1.5 * hv)] {
+            let x = b.x + 18.0;
+            p.fill_rr(x - 7.0, cy + d - 0.75, 14.0, 1.5, 0.75, col);
+            p.fill_circle(x + at, cy + d, 2.6, col);
+        }
+        p.text_v("Manual", b.x + 34.0, cy, 12.5, W_SEMI, col, 70.0);
+        let mut x = b.r() - 14.0;
+        p.icon(ic::CHEV_RIGHT, x + 2.0 * hv, cy, 10.0, col);
+        x -= 14.0;
+        for a in [2u8, 1, 0] {
+            let v = s.val[a as usize];
+            let t = tw(&mut self.sel, Id::FitPad(10 + a), 0.0);
+            t.out(if (v - 1.0).abs() >= 0.005 { 1.0 } else { 0.0 }, c.now, 0.2);
+            let t = t.get(c);
+            if t > 0.01 {
+                let w = 52.0 * t;
+                p.push_alpha(t);
+                glyph_axis(p, x - w + 8.0, cy, a, col);
+                p.text_v(&format!("{}%", (v * 100.0).round() as i32), x - w + 18.0, cy, 12.0, W_SEMI, col, 40.0);
+                p.pop_alpha();
+                x -= w;
             }
         }
+        p.pop();
+        if live {
+            rows_out.push((id, b));
+        }
+    }
+
+    fn draw_fit_back(&mut self, p: &mut P, c: &Clock, b: R) {
+        let pal = p.pal;
+        let (hv, pr) = self.hp(Id::MoreBack, c);
+        p.push_scale(1.0 - 0.06 * pr, b.cx(), b.cy());
+        p.fill_rr(b.x, b.y, b.w, b.h, 9.0, pal.t1.with_a(0.05 + 0.05 * hv));
+        p.icon(ic::CHEV_LEFT, b.cx() - 2.0 * hv, b.cy(), 11.0, pal.t2);
+        p.pop();
+    }
+
+    /// Low window: the way back, film and steps side by side.
+    pub(super) fn draw_fit_flat(&mut self, p: &mut P, c: &Clock, s: &Spec, rr: R, live: bool, rows_out: &mut Vec<(Id, R)>) {
+        let b = R::new(rr.x, rr.y + 2.0, BACK_W - 4.0, rr.h - 4.0);
+        p.push_alpha(1.0 - 0.8 * self.fit_ghost.at(c.now));
+        self.draw_fit_back(p, c, b);
         p.pop_alpha();
-        x += 2.0 * tw_ + 8.0;
-        let steps_w = 116.0;
-        let pad = R::new(x, rr.y + 2.0, rr.r() - steps_w - 8.0 - x, rr.h - 4.0);
+        if live {
+            rows_out.push((Id::MoreBack, b));
+        }
+        let (x, steps_w) = (rr.x + BACK_W, 116.0);
+        let pad = R::new(x, rr.y + 2.0, rr.r() - steps_w - 6.0 - x, rr.h - 4.0);
         self.draw_fit_pad(p, c, s, pad, live, rows_out);
         self.draw_fit_steps(p, c, s, R::new(rr.r() - steps_w, rr.y + 2.0, steps_w, rr.h - 4.0), true, live, rows_out);
     }
@@ -245,6 +311,7 @@ impl S {
         let sh = sw / s.win;
         let half = (sw * s.share.0 * 0.5, sh * s.share.1 * 0.5);
         self.fit_geom = (cx, cy, half.0, half.1);
+        self.fit_edge = (1.0 / s.share.0.max(0.01) as f64, 1.0 / s.share.1.max(0.01) as f64);
         // In the hand it follows at once, every other change glides.
         let want = [s.share.0 * (s.val[0] * s.val[1]) as f32, s.share.1 * (s.val[0] * s.val[2]) as f32];
         let mut f = [0.0; 2];
@@ -499,6 +566,8 @@ fn glyph_axis(p: &P, cx: f32, cy: f32, axis: u8, col: C) {
 mod tests {
     use super::*;
 
+    const ONE: (f64, f64) = (1.0, 1.0);
+
     fn pull(axis: u8, from: (f32, f32), dir: (f32, f32), val: [f64; 3]) -> Pull {
         Pull { axis, from, dir, val }
     }
@@ -507,26 +576,37 @@ mod tests {
     fn the_edge_follows_the_hand_and_both_sides_are_the_same() {
         let half = (80.0, 45.0);
         // Right edge 40 points out, left edge 40 points out: the same width.
-        let r = pulled(&pull(1, (80.0, 0.0), (1.0, 1.0), [1.0; 3]), 120.0, 7.0, half);
-        let l = pulled(&pull(1, (-80.0, 0.0), (-1.0, 1.0), [1.0; 3]), -120.0, -7.0, half);
+        let r = pulled(&pull(1, (80.0, 0.0), (1.0, 1.0), [1.0; 3]), 120.0, 7.0, half, ONE);
+        let l = pulled(&pull(1, (-80.0, 0.0), (-1.0, 1.0), [1.0; 3]), -120.0, -7.0, half, ONE);
         assert_eq!((r, l), (1.5, 1.5));
         // Bottom edge inwards.
-        assert_eq!(pulled(&pull(2, (0.0, 45.0), (1.0, 1.0), [1.0; 3]), 30.0, 36.0, half), 0.8);
+        assert_eq!(pulled(&pull(2, (0.0, 45.0), (1.0, 1.0), [1.0; 3]), 30.0, 36.0, half, ONE), 0.8);
         // A corner along the diagonal changes both, from a film that is already wider.
         let v = [1.0, 1.25, 1.0];
-        assert_eq!(pulled(&pull(0, (100.0, 45.0), (1.0, 1.0), v), 150.0, 67.5, half), 1.5);
+        assert_eq!(pulled(&pull(0, (100.0, 45.0), (1.0, 1.0), v), 150.0, 67.5, half, ONE), 1.5);
         // With a large size the edge still stays under the pointer.
-        assert_eq!(pulled(&pull(1, (160.0, 0.0), (1.0, 1.0), [2.0, 1.0, 1.0]), 192.0, 0.0, half), 1.2);
+        assert_eq!(pulled(&pull(1, (160.0, 0.0), (1.0, 1.0), [2.0, 1.0, 1.0]), 192.0, 0.0, half, ONE), 1.2);
     }
 
     #[test]
     fn it_holds_on_to_100_and_stops_at_the_limits() {
         let half = (80.0, 45.0);
         let p = pull(1, (96.0, 0.0), (1.0, 1.0), [1.0, 1.2, 1.0]);
-        assert_eq!(pulled(&p, 82.0, 0.0, half), 1.0);
-        assert_eq!(pulled(&p, 76.0, 0.0, half), 0.95);
-        assert_eq!(pulled(&p, 900.0, 0.0, half), 2.0);
-        assert_eq!(pulled(&p, -900.0, 0.0, half), 0.5);
+        assert_eq!(pulled(&p, 82.0, 0.0, half, ONE), 1.0);
+        assert_eq!(pulled(&p, 84.0, 0.0, half, ONE), 1.0);
+        assert_eq!(pulled(&p, 74.0, 0.0, half, ONE), 0.925);
+        // Height: the film (74 % of the window) meets the top and the bottom at 135 %.
+        let edge = (1.0, 1.0 / 0.74);
+        let (p2, half2) = (pull(2, (0.0, 33.3), (1.0, 1.0), [1.0; 3]), (80.0, 33.3));
+        let top = clamp_video_scale(edge.1);
+        assert_eq!(pulled(&p2, 0.0, 45.0 - 3.0, half2, edge), top);
+        assert_eq!(pulled(&p2, 0.0, 45.0 + 3.0, half2, edge), top);
+        assert!(pulled(&p2, 0.0, 45.0 + 6.0, half2, edge) > top + 0.1);
+        // With a larger size the window is nearer.
+        let p3 = pull(2, (0.0, 33.3), (1.0, 1.0), [1.2, 1.0, 1.0]);
+        assert_eq!(pulled(&p3, 0.0, 33.3 + 5.0, half2, edge), clamp_video_scale(edge.1 / 1.2));
+        assert_eq!(pulled(&p, 900.0, 0.0, half, ONE), 2.0);
+        assert_eq!(pulled(&p, -900.0, 0.0, half, ONE), 0.5);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 
+use rust_video_player::core::looks::{FilmLook, LookStore};
 use rust_video_player::core::command::{clamp_speed, clamp_video_scale, clamp_volume};
 use rust_video_player::core::keymap::Modifiers;
 use rust_video_player::core::paths::{
@@ -87,7 +88,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ACTIVATE, WM_APP, WM_APPCOMMAND, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA,
     WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_INPUT, WM_MOUSEWHEEL,
     WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE,
     WM_PAINT, WM_QUIT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
     WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
@@ -104,6 +105,7 @@ use crate::subs::providers::{normalize_iso_lang, normalize_langs};
 use crate::subs::{
     pick_suggestion_index, should_suggest_for_video, CachedSearch, SubsEvent, SubsService,
 };
+use crate::touchpad::Touchpad;
 use crate::ui_api::{
     HitZone, MouseButton, MusicView, OnlineSubs, PaintResult, RecentItem, SearchState, SyncState, Ui, UiData,
     UiEvent, UpdatePhase, UpdateView,
@@ -226,6 +228,7 @@ struct App {
     settings_store: SettingsStore,
     resume_store: ResumeStore,
     volume_store: VolumeStore,
+    look_store: LookStore,
     periodic_saver: PeriodicSaver,
     playlist: FolderPlaylist,
     play_order: MusicPlayOrder,
@@ -281,6 +284,7 @@ struct App {
     music: MusicView,
     music_svc: MusicService,
     smtc: SmtcService,
+    touchpad: Touchpad,
     music_folder_serial: u64,
     music_folder_key: Option<String>,
     music_tags_cache: HashMap<String, TrackInfo>,
@@ -352,6 +356,47 @@ impl App {
     fn save_volumes_now(&mut self) {
         if let Ok(Some(bytes)) = self.volume_store.take_dirty_bytes() {
             disk_job(DiskJob::Write(self.volume_store.path().to_path_buf(), bytes));
+        }
+        if let Ok(Some(bytes)) = self.look_store.take_dirty_bytes() {
+            disk_job(DiskJob::Write(self.look_store.path().to_path_buf(), bytes));
+        }
+    }
+
+    /// Picture size and speed of the open film were changed: they belong to this film.
+    fn remember_look(&mut self) {
+        let (false, Some(film)) = (self.state.music, self.current_file.as_deref()) else { return };
+        let look = FilmLook {
+            fit: self.settings_store.get().video_fit.clone(),
+            zoom: self.state.video_zoom,
+            width: self.state.video_scale_x,
+            height: self.state.video_scale_y,
+            speed: self.state.speed,
+        };
+        if self.look_store.record(film, look) {
+            self.schedule_volume_save();
+        }
+    }
+
+    /// Shows the picture and plays as `look` says. Nothing is remembered here.
+    fn apply_look(&mut self, look: &FilmLook) {
+        if self.settings_store.get().video_fit != look.fit {
+            let mut s = self.settings_store.get().clone();
+            s.video_fit = look.fit.clone();
+            self.settings_store.replace(s);
+            self.save_settings_now();
+            if let Some(ref mut eng) = self.engine {
+                eng.apply_settings(self.settings_store.get());
+            }
+        }
+        (self.state.video_zoom, self.state.video_scale_x, self.state.video_scale_y) = (look.zoom, look.width, look.height);
+        self.state.speed = look.speed;
+        let view = self.ui_host.as_ref().map(|h| h.size_px());
+        if let Some(ref mut eng) = self.engine {
+            if let Some((w, h)) = view {
+                eng.set_view(w, h);
+            }
+            eng.set_video_transform(look.zoom, look.width, look.height);
+            eng.set_speed(look.speed);
         }
     }
 
@@ -565,6 +610,9 @@ impl App {
                 self.sync_cursor_visibility();
             }
             self.sync_wake_timer(paint_res.wake_at, now);
+            if paint_res.tick {
+                self.dispatch_ui_event(UiEvent::Tick);
+            }
         }
     }
 
@@ -906,13 +954,10 @@ impl App {
                 spectrum: Some(spectrum),
                 tracks: kept_tracks,
             };
-            if self.state.has_custom_video_scale() {
-                self.state.video_zoom = 1.0;
-                self.state.video_scale_x = 1.0;
-                self.state.video_scale_y = 1.0;
-                if let Some(ref mut engine) = self.engine {
-                    engine.set_video_transform(1.0, 1.0, 1.0);
-                }
+            // Songs share one speed; the speed of a film is not theirs.
+            if !was_music {
+                let fit = self.settings_store.get().video_fit.clone();
+                self.apply_look(&FilmLook { fit, ..FilmLook::default() });
             }
         } else {
             self.music_svc.cancel_song();
@@ -923,6 +968,8 @@ impl App {
             self.music_tags_dispatched.clear();
             self.music = MusicView::default();
             self.play_order.reset();
+            let look = self.look_store.lookup(&path);
+            self.apply_look(&look);
         }
         let target_vol = if is_music {
             self.settings_store.get().music_volume
@@ -1050,12 +1097,9 @@ impl App {
         self.flush_volumes();
         let default_vol = self.settings_store.get().volume;
         self.state.volume = default_vol;
-        self.state.video_zoom = 1.0;
-        self.state.video_scale_x = 1.0;
-        self.state.video_scale_y = 1.0;
+        self.apply_look(&FilmLook::default());
         if let Some(ref mut engine) = self.engine {
             engine.set_volume(default_vol);
-            engine.set_video_transform(1.0, 1.0, 1.0);
             engine.stop();
         }
         self.current_file = None;
@@ -2968,6 +3012,9 @@ impl App {
                 self.rebuild_ui_host();
             }
         }
+        if let (false, Some(eng)) = (same, self.engine.as_mut()) {
+            eng.set_view(width_px, height_px);
+        }
         if !same && sync_subs {
             self.sync_sub_margin();
         }
@@ -3506,6 +3553,7 @@ impl App {
                 if let Some(ref mut eng) = self.engine {
                     eng.set_speed(s);
                 }
+                self.remember_look();
                 self.notify_state_changed();
             }
             Command::AdjustSpeed { delta } => {
@@ -3514,6 +3562,7 @@ impl App {
                 if let Some(ref mut eng) = self.engine {
                     eng.set_speed(s);
                 }
+                self.remember_look();
                 self.notify_state_changed();
             }
             Command::ResetSpeed => {
@@ -3521,6 +3570,7 @@ impl App {
                 if let Some(ref mut eng) = self.engine {
                     eng.set_speed(1.0);
                 }
+                self.remember_look();
                 self.notify_state_changed();
             }
             Command::ToggleFullscreen => {
@@ -3812,9 +3862,14 @@ impl App {
                 self.state.video_zoom = z;
                 self.state.video_scale_x = sx;
                 self.state.video_scale_y = sy;
+                let view = self.ui_host.as_ref().map(|h| h.size_px());
                 if let Some(ref mut eng) = self.engine {
+                    if let Some((w, h)) = view {
+                        eng.set_view(w, h);
+                    }
                     eng.set_video_transform(z, sx, sy);
                 }
+                self.remember_look();
                 self.notify_state_changed();
             }
             // Handled outside RefCell borrow by `drain_pending_commands`.
@@ -3831,8 +3886,12 @@ impl App {
         let old_default_vol = self.settings_store.get().volume;
         let old_music_vol = self.settings_store.get().music_volume;
         let old_play_mode = self.settings_store.get().play_mode;
+        let old_fit = self.settings_store.get().video_fit.clone();
         self.settings_store.replace(next);
         self.save_settings_now();
+        if old_fit != self.settings_store.get().video_fit {
+            self.remember_look();
+        }
         let saved = self.settings_store.get().clone();
 
         self.state.theme = saved.theme_id.clone();
@@ -3918,6 +3977,7 @@ pub fn run(
     let settings_store = SettingsStore::load_from_dir(&data_root);
     let resume_store = ResumeStore::load_from_dir(&data_root);
     let volume_store = VolumeStore::load_from_dir(&data_root);
+    let look_store = LookStore::load_from_dir(&data_root);
     let playlist_orders = PlaylistOrderStore::load_from_dir(&data_root);
 
     let bounds_override = after_state.as_ref().and_then(|a| {
@@ -4050,6 +4110,7 @@ pub fn run(
     let update_view = update.initial_view();
     let music_svc = MusicService::new(hwnd, WM_APP_MUSIC_EVENT);
     let smtc = SmtcService::new(hwnd, WM_APP_SMTC_EVENT, hidden);
+    Touchpad::listen(hwnd);
 
     let app_cell = Box::new(RefCell::new(App {
         hwnd,
@@ -4066,6 +4127,7 @@ pub fn run(
         settings_store,
         resume_store,
         volume_store,
+        look_store,
         periodic_saver: PeriodicSaver::default(),
         playlist: FolderPlaylist::default(),
         play_order: MusicPlayOrder::new(init_play_mode),
@@ -4112,6 +4174,7 @@ pub fn run(
         music: MusicView::default(),
         music_svc,
         smtc,
+        touchpad: Touchpad::default(),
         music_folder_serial: 0,
         music_folder_key: None,
         music_tags_cache: HashMap::new(),
@@ -4892,6 +4955,16 @@ unsafe extern "system" fn main_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
 
+        WM_INPUT => {
+            if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                let now = app.clock.now_secs();
+                if let Some(ratio) = app.touchpad.input(lparam, now) {
+                    app.dispatch_ui_event(UiEvent::Pinch { ratio });
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
         WM_MOUSEWHEEL => {
             if let Ok(mut app) = (*ptr).try_borrow_mut() {
                 let raw_delta = ((wparam.0 >> 16) as i16) as f32;
@@ -4907,6 +4980,11 @@ unsafe extern "system" fn main_wnd_proc(
                 // Windows Precision Touchpad two-finger pinch-to-zoom sets MK_CONTROL (0x0008) in wparam
                 // without depressing the physical Ctrl key.
                 if (wparam.0 & 0x0008) != 0 {
+                    let now = app.clock.now_secs();
+                    // The fingers themselves tell more than these notches (WM_INPUT below).
+                    if !mods.ctrl && app.touchpad.begin(now) {
+                        return LRESULT(0);
+                    }
                     mods.ctrl = true;
                 }
                 if (wparam.0 & 0x0004) != 0 {

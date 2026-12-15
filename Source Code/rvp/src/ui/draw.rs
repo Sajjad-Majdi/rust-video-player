@@ -109,7 +109,7 @@ impl S {
             self.draw_playing(p, st, data, c);
         } else {
             self.seek_geom = None;
-            self.vol_geom = None;
+            (self.vol_geom, self.speed_geom) = (None, None);
             self.draw_sheet_dim(p, c);
             self.draw_subs(p, st, data, c);
         }
@@ -135,6 +135,7 @@ impl S {
             c.wake_at(self.last_act + 2.5);
         }
         self.fit_wake(c);
+        self.zoom_wake(c);
         if let Some(t) = self.upnext_at {
             c.wake_at(t + 5.0);
         }
@@ -764,7 +765,7 @@ impl S {
         let by = h - m - bh;
         if ch <= 0.01 {
             self.seek_geom = None;
-            self.vol_geom = None;
+            (self.vol_geom, self.speed_geom) = (None, None);
             return;
         }
         let live = !st.has_media() || self.chrome_on || ch > 0.3;
@@ -805,9 +806,23 @@ impl S {
 
         let speed_s = fmt_speed(st.speed);
         self.speed_txt.set(&speed_s, now);
-        let speed_w = p.measure(&speed_s, 14.0, W_BOLD) + 22.0;
+        if self.speed_drag {
+            self.speed_txt.prev.clear();
+        }
+        let speed_w = speed_text_w(p, &speed_s);
+        let ss_w = self.speed_width(c);
 
-        let room = !music || eq_w >= 520.0 || self.vol_open.target() < 0.5;
+        let right_items = [
+            (Id::ListBtn, 40.0, eq_w >= if music { 420.0 } else { 560.0 }),
+            (Id::MoreBtn, 40.0, eq_w < if music { 470.0 } else { 640.0 }),
+            (Id::FitBtn, 40.0, !music && eq_w >= 640.0),
+            (Id::SpeedBtn, speed_w + ss_w, eq_w >= if music { 470.0 } else { 600.0 }),
+            (Id::AvBtn, 40.0, !music),
+        ];
+        // Beside an open slider the time may have no room.
+        let sliders = 84.0 * self.vol_open.target() + speed::SLIDER_W * self.speed_open.target();
+        let buttons = right_items.iter().filter(|i| i.2 && i.0 != Id::SpeedBtn).count() + 3 + (st.has_next || music) as usize + music as usize;
+        let room = sliders < 1.0 || 42.0 * buttons as f32 + speed_w + sliders + time_w + 40.0 < bw;
         let left_items = [
             (Id::Prev, 40.0, music || eq_w >= 520.0),
             (Id::Play, 40.0, true),
@@ -826,13 +841,6 @@ impl S {
             }
             x += eff + 2.0 * v;
         }
-        let right_items = [
-            (Id::ListBtn, 40.0, eq_w >= if music { 420.0 } else { 560.0 }),
-            (Id::MoreBtn, 40.0, eq_w < if music { 470.0 } else { 640.0 }),
-            (Id::FitBtn, 40.0, !music && eq_w >= 640.0),
-            (Id::SpeedBtn, speed_w, eq_w >= if music { 470.0 } else { 600.0 }),
-            (Id::AvBtn, 40.0, !music),
-        ];
         let mut rx = bx + bw - 8.0;
         for (id, iw, want) in right_items {
             let (ww, v) = self.item(c, id, iw, want);
@@ -1045,15 +1053,31 @@ impl S {
                 }
             }
             Id::SpeedBtn => {
-                let open = open_kind == Some(PopKind::Speed);
+                // The number stays at the right end, the slider opens to the left of it.
+                let open = (r.w - speed_text_w(p, &self.speed_txt.cur)).clamp(0.0, speed::SLIDER_W);
+                let tr = R::new(r.x + open, r.y, (r.w - open).max(40.0), r.h);
+                let cx = tr.cx();
                 p.push_scale(v, cx, cy);
-                let pr = self.btn_bg(p, c, id, r, open);
+                let pr = self.btn_bg(p, c, id, tr, false);
                 p.push_scale(1.0 - 0.1 * pr, cx, cy);
                 self.swap_text(p, c, &self.speed_txt.clone(), cx, cy, 14.0, W_BOLD, pal.t1, true);
                 p.pop();
                 p.pop();
+                if open > 1.0 {
+                    let x1 = tr.x - 10.0;
+                    let x0 = tr.x - speed::SLIDER_W + 12.0;
+                    p.clip(r.x, r.y, open, 40.0);
+                    p.push_alpha((open / 40.0).min(1.0));
+                    self.draw_speed_track(p, c, x0, x1, cy);
+                    p.pop_alpha();
+                    p.unclip();
+                    if live && open > 30.0 {
+                        self.speed_geom = Some((x0, x1));
+                        self.hit(R::new(r.x, r.y + 6.0, open, 28.0), Id::SpeedSlider, false);
+                    }
+                }
                 if live && v > 0.5 {
-                    self.hit(r, id, true);
+                    self.hit(tr, id, true);
                 }
             }
             _ => {}
@@ -1451,7 +1475,8 @@ impl S {
 
         // Status pill, top centre.
         if let Some(pl) = &self.pill {
-            let a = timed(c, pl.at, 0.18, 1.2, 0.25);
+            // Comes once, however often the value changes, and goes after the last change.
+            let a = timed(c, pl.at - 0.18, 0.18, 1.38, 0.25) * ease(Ease::Out, c.since(pl.since, 0.18) / 0.18);
             if a <= 0.0 && now - pl.at > 0.3 {
                 if !pl.clear_error {
                     self.pill = None;
@@ -1464,7 +1489,9 @@ impl S {
                 let icon = pl.icon;
                 let vol = pl.vol;
                 let size = 13.5;
-                let tw_ = p.measure(&text, size, W_SEMI).max(if (now - changed) < 0.2 { p.measure(&prev, size, W_SEMI) } else { 0.0 });
+                // A running number does not shake the pill.
+                let wide: String = text.chars().map(|ch| if ch.is_ascii_digit() { '0' } else { ch }).collect();
+                let tw_ = p.measure(&wide, size, W_SEMI).max(if (now - changed) < 0.2 { p.measure(&prev, size, W_SEMI) } else { 0.0 });
                 let icon_w = if icon.is_some() { 26.0 } else { 0.0 };
                 let bar_w = if vol.is_some() { 72.0 } else { 0.0 };
                 let target_w = 18.0 + icon_w + bar_w + tw_ + 18.0;
@@ -1624,4 +1651,9 @@ pub fn fmt_num(v: f64) -> String {
     } else {
         format!("{:.1}", v)
     }
+}
+
+/// Room of the speed in the bar. It is the same for the usual numbers, so nothing moves under the pointer.
+fn speed_text_w(p: &mut P, s: &str) -> f32 {
+    p.measure("1.5\u{00D7}", 14.0, W_BOLD).max(p.measure(s, 14.0, W_BOLD)) + 14.0
 }

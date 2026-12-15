@@ -70,6 +70,7 @@ pub struct Clock {
     pub now: f64,
     active: Cell<bool>,
     wake: Cell<f64>,
+    tick: Cell<bool>,
 }
 
 impl Clock {
@@ -78,6 +79,7 @@ impl Clock {
             now,
             active: Cell::new(false),
             wake: Cell::new(f64::INFINITY),
+            tick: Cell::new(false),
         }
     }
     /// Something moves this frame: paint again on the next vsync.
@@ -89,6 +91,14 @@ impl Clock {
         if t > self.now && t < self.wake.get() {
             self.wake.set(t);
         }
+    }
+    /// Like `keep`, and the next step needs an event of its own (commands leave the UI only with events).
+    pub fn tick(&self) {
+        self.tick.set(true);
+        self.keep();
+    }
+    pub fn ticking(&self) -> bool {
+        self.tick.get()
     }
     pub fn animating(&self) -> bool {
         self.active.get()

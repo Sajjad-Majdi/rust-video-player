@@ -15,14 +15,16 @@ mod lists;
 mod music;
 mod updates;
 mod panels;
+mod speed;
 mod subs;
 pub mod theme;
+mod zoom;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use rust_video_player::core::keymap::{key_from_win32, seek_percent_command, KeyAction, KeyCode, Modifiers, UiAction};
-use rust_video_player::{clamp_speed, clamp_video_scale, clamp_volume, is_audio_path, is_subtitle_path, is_video_path, Command, PlayMode, PlayerState, SeekMode, Settings, SubSlot, SubtitleTrack};
+use rust_video_player::{clamp_speed, clamp_video_scale, clamp_volume, SPEED_STEP, is_audio_path, is_subtitle_path, is_video_path, Command, PlayMode, PlayerState, SeekMode, Settings, SubSlot, SubtitleTrack};
 
 use crate::ui_api::{HitZone, MouseButton, PaintCx, PaintResult, RecentItem, Ui, UiData, UiEvent};
 
@@ -68,7 +70,6 @@ impl R {
 }
 
 /// Popup row groups for `Id::Row`.
-pub const G_SPEED: u8 = 0;
 pub const G_AUDIO: u8 = 1;
 pub const G_SUB: u8 = 2;
 pub const G_FILE: u8 = 4;
@@ -79,11 +80,12 @@ pub const G_LANG: u8 = 7;
 /// Online results: the row, its "bottom" button and its "top" button.
 pub const G_HIT: u8 = 8;
 pub const G_FIT: u8 = 9;
+/// The way from the presets to the parts for the hand.
+pub const FIT_MANUAL: u16 = 4;
 
 /// A dragged file that is none of ours.
 const CANT_PLAY: &str = "Can't play this file";
 
-pub const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 pub const SUB_SIZES: [u32; 4] = [34, 42, 52, 64];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -108,6 +110,7 @@ pub enum Id {
     Time,
     AvBtn,
     SpeedBtn,
+    SpeedSlider,
     /// Repeat all / repeat one / shuffle (music).
     ModeBtn,
     FitBtn,
@@ -126,6 +129,8 @@ pub enum Id {
     DelayPlus,
     DelayReset,
     MoreBack,
+    /// Speed slider in More (narrow window).
+    SpeedRow,
     ListSort,
     ListAuto,
     ListFolder,
@@ -203,6 +208,7 @@ impl Id {
                 | Id::Time
                 | Id::AvBtn
                 | Id::SpeedBtn
+                | Id::SpeedSlider
                 | Id::ModeBtn
                 | Id::FitBtn
                 | Id::MoreBtn
@@ -232,6 +238,7 @@ impl Id {
                 | Id::DelayPlus
                 | Id::DelayReset
                 | Id::MoreBack
+                | Id::SpeedRow
                 | Id::SlotSeg(_)
                 | Id::SubFind
                 | Id::SubFile
@@ -274,7 +281,6 @@ pub struct Hit {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PopKind {
-    Speed,
     /// How the picture sits in the window.
     Fit,
     Av,
@@ -295,7 +301,7 @@ pub struct Popup {
     pub hl_a: Tween,
     pub scroll: f32,
     pub scroll_tw: Tween,
-    /// More: 0 root, 1 speed page. Av: 0 tracks, 1 online results, 2 languages.
+    /// Fit: 0 presets, 1 by hand. More: 0 root, 2 picture size, 3 by hand. Av: 0 tracks, 1 online results, 2 languages.
     pub page: u8,
     pub page_tw: Tween,
     pub page_dir: f32,
@@ -367,6 +373,8 @@ pub struct Pill {
     pub text: String,
     pub prev: String,
     pub changed_at: f64,
+    /// Start of the fade in; `at` is the last change and starts the way out.
+    pub since: f64,
     pub at: f64,
     pub danger: bool,
     pub icon: Option<char>,
@@ -421,7 +429,10 @@ pub(crate) struct S {
     pub press_video: Option<(f32, f32)>,
     pub pending_click: Option<f64>,
     pub wheel_acc: f32,
-    pub zoom_acc: f32,
+    /// Size, at which the film on the board is as wide and as high as the window.
+    pub fit_edge: (f64, f64),
+    /// Picture size on its way.
+    pub zoom: Option<zoom::Glide>,
 
     // focus (keyboard)
     pub focus: Option<Id>,
@@ -487,6 +498,16 @@ pub(crate) struct S {
     pub time: Swap,
     pub time_remaining: bool,
     pub speed_txt: Swap,
+    pub speed_hover: bool,
+    pub speed_open: Tween,
+    pub speed_left_at: f64,
+    pub speed_drag: bool,
+    pub speed_knob: Tween,
+    /// Place of the thumb, 0..=1.
+    pub speed_disp: Tween,
+    pub speed_geom: Option<(f32, f32)>,
+    /// Speed before the last click back to 1x.
+    pub speed_back: f64,
 
     // seek
     pub seek_hover: bool,
@@ -632,7 +653,8 @@ impl S {
             press_video: None,
             pending_click: None,
             wheel_acc: 0.0,
-            zoom_acc: 0.0,
+            fit_edge: (1.0, 1.0),
+            zoom: None,
             focus: None,
             focus_vis: false,
             focus_r: [Tween::new(0.0); 4],
@@ -683,6 +705,14 @@ impl S {
             time: Swap::default(),
             time_remaining: false,
             speed_txt: Swap::default(),
+            speed_hover: false,
+            speed_open: Tween::new(0.0),
+            speed_left_at: -10.0,
+            speed_drag: false,
+            speed_knob: Tween::new(0.0),
+            speed_disp: Tween::new(0.5),
+            speed_geom: None,
+            speed_back: 1.0,
             seek_hover: false,
             seek_grow: Tween::new(0.0),
             seek_drag: false,
@@ -1051,6 +1081,9 @@ impl S {
             let v = if st.muted { 0.0 } else { st.volume as f32 };
             self.vol_disp.out(v, now, 0.2);
         }
+        if !self.speed_drag {
+            self.speed_disp.out(speed::place(st.speed), now, 0.2);
+        }
         let sheet_shift = if (self.sheet_open || self.drawer_open()) && self.w >= 720.0 { 1.0 } else { 0.0 };
         self.sheet_shift.out(sheet_shift, now, 0.25);
 
@@ -1072,6 +1105,7 @@ impl S {
             || self.drawer_open()
             || self.seek_drag
             || self.vol_drag
+            || self.speed_drag
             || self.fit_pull.is_some()
             || self.fit_held.is_some()
             || self.drag.is_some()
@@ -1116,6 +1150,7 @@ impl S {
             }
         }
         self.fit_tick(st, now, out);
+        self.zoom_tick(st, data, now, out);
         if let Some(t0) = self.upnext_at {
             if now >= t0 + 5.0 && st.has_next {
                 self.upnext_fired = data.open_serial;
@@ -1147,6 +1182,11 @@ impl S {
                     p.prev = std::mem::replace(&mut p.text, text.to_string());
                     p.changed_at = now;
                 }
+                // Already on its way out: back in from where it is.
+                let gone = ((now - p.at - 1.38) / 0.25).clamp(0.0, 1.0);
+                if gone > 0.0 {
+                    p.since = now - 0.18 * (1.0 - gone);
+                }
                 p.at = now;
                 p.danger = danger;
                 p.icon = icon;
@@ -1157,6 +1197,7 @@ impl S {
                     text: text.to_string(),
                     prev: String::new(),
                     changed_at: -10.0,
+                    since: now,
                     at: now,
                     danger,
                     icon,
@@ -1269,7 +1310,6 @@ impl S {
 
     fn pop_button(&self) -> Id {
         match self.pop.as_ref().map(|p| (p.kind, p.at.is_some())) {
-            Some((PopKind::Speed, _)) => Id::SpeedBtn,
             Some((PopKind::Fit, _)) => Id::FitBtn,
             Some((PopKind::Av, _)) => Id::AvBtn,
             Some((PopKind::More, _)) => Id::MoreBtn,
@@ -1365,7 +1405,7 @@ impl S {
             Id::VolIcon => out.push(Command::ToggleMute),
             Id::Time => self.time_remaining = !self.time_remaining,
             Id::AvBtn => self.toggle_popup(PopKind::Av, None, now),
-            Id::SpeedBtn => self.toggle_popup(PopKind::Speed, None, now),
+            Id::SpeedBtn => self.speed_click(st, out),
             Id::FitBtn => self.toggle_popup(PopKind::Fit, None, now),
             Id::MoreBtn => self.toggle_popup(PopKind::More, None, now),
             Id::ModeBtn => self.next_mode(st, now, out),
@@ -1387,9 +1427,6 @@ impl S {
                 self.activate_row(id, st, data, now, out)
             }
             Id::FitReset => {
-                if panels::fit_index(data.settings) != 0 {
-                    self.update_settings(data, |s| s.video_fit = "fit".into(), out);
-                }
                 if st.has_custom_video_scale() {
                     out.push(Command::SetVideoTransform {
                         zoom: 1.0,
@@ -1608,6 +1645,9 @@ impl S {
         if self.vol_drag {
             self.vol_from_x(x, st.muted, out);
         }
+        if self.speed_drag {
+            self.speed_from_x(x, st, out);
+        }
         if let Some(i) = self.slider_drag {
             self.slide_to(i, x, data, now, out);
         }
@@ -1654,6 +1694,7 @@ impl S {
             }
         }
         self.vol_knob.out(if matches!(id, Id::VolSlider) || self.vol_drag { 1.0 } else { 0.0 }, now, 0.15);
+        self.hover_speed(id, now);
         // Popup rows: the highlight follows the pointer and glides.
         if let Some(pop) = &mut self.pop {
             if id.fit_axis().is_some() || id == Id::FitReset {
@@ -1672,7 +1713,7 @@ impl S {
         if id != self.tip_block {
             self.tip_block = Id::None;
         }
-        let tip = if (self.pop.is_some() && !matches!(id, Id::SubFile | Id::AudioFile | Id::FitVal(_) | Id::FitReset)) || self.upd_open || self.seek_drag || self.vol_drag || self.fit_pull.is_some() || id == self.tip_block {
+        let tip = if (self.pop.is_some() && !matches!(id, Id::SubFile | Id::AudioFile | Id::FitVal(_) | Id::FitReset)) || self.upd_open || self.seek_drag || self.vol_drag || self.speed_drag || self.fit_pull.is_some() || id == self.tip_block {
             None
         } else {
             self.tip_for(id, st, data)
@@ -1750,6 +1791,8 @@ impl S {
             Id::SubFile => s("Subtitle file from this PC", ""),
             Id::AudioFile => s("Sound file from this PC", ""),
             Id::ListBtn => s("Playlist", ""),
+            Id::SpeedBtn if (st.speed - 1.0).abs() > 0.001 => s("Normal speed", "Backspace"),
+            Id::SpeedBtn if self.speed_back != 1.0 => s(&format!("Back to {}", fmt_speed(self.speed_back)), ""),
             Id::SpeedBtn => s("Speed", "[  ]"),
             Id::ModeBtn => s(st.play_mode.label(), "R"),
             Id::FitBtn => s("Picture size", ""),
@@ -1792,6 +1835,7 @@ impl S {
             self.vol_hover = false;
             self.vol_left_at = now;
         }
+        self.hover_speed(Id::None, now);
         if self.tip_id != Id::None {
             self.tip_id = Id::None;
             self.tip_vis.out(0.0, now, 0.12);
@@ -1800,7 +1844,7 @@ impl S {
             p.hl_a.out(0.0, now, 0.12);
         }
         // Controls hide 0.6 s after the pointer leaves a playing window.
-        if st.is_playing() && !self.seek_drag && !self.vol_drag && self.fit_pull.is_none() {
+        if st.is_playing() && !self.seek_drag && !self.vol_drag && !self.speed_drag && self.fit_pull.is_none() {
             self.last_act = self.last_act.min(now - 2.5 + 0.6);
         }
     }
@@ -1833,7 +1877,6 @@ impl S {
         // Another button of the bar opens its own popup at once.
         let own = match self.pop.as_ref().map(|p| p.kind) {
             Some(PopKind::Av) => Id::AvBtn,
-            Some(PopKind::Speed) => Id::SpeedBtn,
             Some(PopKind::Fit) => Id::FitBtn,
             Some(PopKind::List) => Id::ListBtn,
             Some(PopKind::More) => Id::MoreBtn,
@@ -1844,6 +1887,7 @@ impl S {
                 id,
                 Id::AvBtn
                     | Id::SpeedBtn
+                    | Id::SpeedSlider
                     | Id::FitBtn
                     | Id::ListBtn
                     | Id::MoreBtn
@@ -1892,6 +1936,11 @@ impl S {
                 self.vol_drag = true;
                 self.vol_knob.out(1.0, now, 0.15);
                 self.vol_from_x(x, st.muted, out);
+            }
+            Id::SpeedSlider | Id::SpeedRow => {
+                self.speed_drag = true;
+                self.speed_knob.out(1.0, now, 0.15);
+                self.speed_from_x(x, st, out);
             }
             Id::Slider(i) => {
                 self.slider_drag = Some(i);
@@ -1957,6 +2006,15 @@ impl S {
             self.release(now);
             return;
         }
+        if self.speed_drag {
+            self.speed_drag = false;
+            if self.pop.is_none() {
+                self.speed_left_at = now;
+            }
+            self.release(now);
+            self.hover_speed(self.hit_id(x, y), now);
+            return;
+        }
         if self.scroll_drag.take().is_some() || self.slider_drag.take().is_some() || self.fit_pull.take().is_some() || self.fit_held.take().is_some() {
             self.release(now);
             return;
@@ -2003,32 +2061,11 @@ impl S {
         self.mouse_down(x, y, button, st, data, now, out);
     }
 
-    fn wheel(&mut self, x: f32, y: f32, delta: f32, mods: Modifiers, st: &PlayerState, now: f64, out: &mut Vec<Command>) {
+    fn wheel(&mut self, x: f32, y: f32, delta: f32, mods: Modifiers, st: &PlayerState, data: &UiData, now: f64, out: &mut Vec<Command>) {
         let id = self.hit_id(x, y);
-        // Two-finger touchpad pinch-to-zoom (Windows Precision Touchpad sends WM_MOUSEWHEEL + MK_CONTROL)
-        // and Ctrl+Wheel zoom the video smoothly.
+        // Ctrl+wheel changes the size of the picture (a pinch comes this way only when the fingers cannot be read).
         if mods.ctrl && st.has_media() && !st.music && !self.sheet_open {
-            let next = if delta.abs() >= 0.9 {
-                self.zoom_acc = 0.0;
-                let step = 0.05 * delta.signum() as f64;
-                clamp_video_scale(((st.video_zoom + step) * 20.0).round() / 20.0)
-            } else {
-                self.zoom_acc += delta * 0.25;
-                let pct = (self.zoom_acc * 100.0).trunc();
-                if pct == 0.0 {
-                    return;
-                }
-                self.zoom_acc -= pct / 100.0;
-                clamp_video_scale(st.video_zoom + (pct as f64) / 100.0)
-            };
-            if (next - st.video_zoom).abs() >= 0.005 {
-                out.push(Command::SetVideoTransform {
-                    zoom: next,
-                    scale_x: st.video_scale_x,
-                    scale_y: st.video_scale_y,
-                });
-            }
-            self.show_pill(&format!("Zoom {}%", (next * 100.0).round() as i32), None, None, false, now);
+            self.zoom_wheel(0, delta, st, data, now);
             return;
         }
         if self.sheet_open {
@@ -2043,8 +2080,11 @@ impl S {
         if let Some(pop) = &mut self.pop {
             if id.is_popup() {
                 if let Some(a) = id.fit_axis() {
-                    let step = if delta > 0.0 { 0.05 } else { -0.05 };
-                    self.step_fit_axis(a, step, st, out);
+                    self.zoom_wheel(a, delta, st, data, now);
+                    return;
+                }
+                if id == Id::SpeedRow {
+                    self.speed_wheel(delta, st, out);
                     return;
                 }
                 // A list of results takes the wheel until it is at its end.
@@ -2073,6 +2113,10 @@ impl S {
             return;
         }
         self.wheel_acc -= steps;
+        if matches!(id, Id::SpeedBtn | Id::SpeedSlider) {
+            self.step_speed(SPEED_STEP * steps as f64, st, out);
+            return;
+        }
         if id == Id::Seek {
             let secs = 5.0 * steps as f64;
             out.push(Command::SeekRel {
@@ -2381,7 +2425,7 @@ impl S {
                     self.pl_drag = None;
                     return true;
                 }
-                let sub_page = self.pop.as_ref().map(|p| matches!(p.kind, PopKind::More | PopKind::Av) && p.page != 0).unwrap_or(false);
+                let sub_page = self.pop.as_ref().map(|p| matches!(p.kind, PopKind::More | PopKind::Av | PopKind::Fit) && p.page != 0).unwrap_or(false);
                 if sub_page {
                     self.activate_row(Id::MoreBack, st, data, now, out);
                 } else {
@@ -2424,6 +2468,10 @@ impl S {
                                 self.step_fit_axis(axis, step, st, out);
                                 return true;
                             }
+                            if self.pop_rows[i].0 == Id::SpeedRow {
+                                self.step_speed(if k == KeyCode::Right { SPEED_STEP } else { -SPEED_STEP }, st, out);
+                                return true;
+                            }
                         }
                         // Left / Right: jump to the nearest row in the other column (Audio & subtitles),
                         // or leave / enter a More sub-page.
@@ -2435,7 +2483,7 @@ impl S {
                             if k == KeyCode::Right {
                                 if let Some(i) = cur {
                                     let id = self.pop_rows[i].0;
-                                    if matches!(id, Id::Row(G_MORE, 2..=4)) {
+                                    if matches!(id, Id::Row(G_MORE, 3..=4) | Id::Row(G_FIT, FIT_MANUAL)) {
                                         self.activate_row(id, st, data, now, out);
                                     }
                                 }
@@ -2787,6 +2835,7 @@ impl Ui for PlayerUi {
         p.finish();
         PaintResult {
             animating: clk.animating(),
+            tick: clk.ticking(),
             wake_at: clk.wake(),
             hide_cursor: s.hide_cursor,
         }
@@ -2802,7 +2851,8 @@ impl Ui for PlayerUi {
             UiEvent::MouseDown { x, y, button, .. } => s.mouse_down(x, y, button, st, data, now, &mut out),
             UiEvent::MouseUp { x, y, button, .. } => s.mouse_up(x, y, button, st, data, now, &mut out),
             UiEvent::DoubleClick { x, y, button } => s.double_click(x, y, button, st, data, now, &mut out),
-            UiEvent::Wheel { x, y, delta, mods } => s.wheel(x, y, delta, mods, st, now, &mut out),
+            UiEvent::Wheel { x, y, delta, mods } => s.wheel(x, y, delta, mods, st, data, now, &mut out),
+            UiEvent::Pinch { ratio } => s.zoom_pinch(ratio, st, data, now),
             UiEvent::Key { vk, scan, mods, repeat } => s.key(vk, scan, mods, repeat, st, data, now, &mut out),
             UiEvent::DragEnter { x, y, paths } => s.drag_enter(x, y, &paths, st, now),
             UiEvent::DragOver { x, y } => {
@@ -2833,7 +2883,7 @@ impl Ui for PlayerUi {
                         let x = s.mx;
                         s.mouse_up(x, s.my, MouseButton::Left, st, data, now, &mut out);
                     }
-                    s.vol_drag = false;
+                    (s.vol_drag, s.speed_drag) = (false, false);
                     s.press_video = None;
                     s.pending_click = None;
                     s.scroll_drag = None;
@@ -3097,7 +3147,29 @@ mod tests {
     }
 
     fn tf(zoom: f64, scale_x: f64, scale_y: f64) -> Command {
-        Command::SetVideoTransform { zoom, scale_x, scale_y }
+        // What the mouse gives is not round to the last digit.
+        let r = |v: f64| (v * 1000.0).round() / 1000.0;
+        Command::SetVideoTransform { zoom: r(zoom), scale_x: r(scale_x), scale_y: r(scale_y) }
+    }
+
+    /// The picture changes of `out` on three digits.
+    fn rounded(out: Vec<Command>) -> Vec<Command> {
+        let f = |c| if let Command::SetVideoTransform { zoom, scale_x, scale_y } = c { tf(zoom, scale_x, scale_y) } else { c };
+        out.into_iter().map(f).collect()
+    }
+
+    /// Frames until the picture size has arrived; gives every size on the way.
+    fn glide(ui: &mut PlayerUi, st: &mut PlayerState, d: &UiData, from: f64) -> Vec<[f64; 3]> {
+        let mut way = Vec::new();
+        for i in 1..120 {
+            for c in ui.event(UiEvent::Tick, st, d, from + i as f64 / 60.0) {
+                if let Command::SetVideoTransform { zoom, scale_x, scale_y } = c {
+                    (st.video_zoom, st.video_scale_x, st.video_scale_y) = (zoom, scale_x, scale_y);
+                    way.push([zoom, scale_x, scale_y]);
+                }
+            }
+        }
+        way
     }
 
     #[test]
@@ -3120,7 +3192,7 @@ mod tests {
             ui.event(UiEvent::MouseUp { x: b.0, y: b.1, button: l, mods: m }, st, &d, now + 0.1);
             assert!(ui.s.fit_pull.is_none());
             assert!(!out.contains(&Command::WindowStartDrag));
-            out
+            rounded(out)
         };
         // Right edge out: only the width. Top edge up: only the height. The film itself: the size.
         assert!(drag(&mut ui, &st, (280.0, 150.0), (304.0, 150.0), 1.1).contains(&tf(1.0, 1.3, 1.0)));
@@ -3161,9 +3233,14 @@ mod tests {
         assert!(quiet(up(&mut ui, &st, plus.1, 1.52)));
         assert!(quiet(ui.event(UiEvent::Tick, &st, &d, 2.0)));
         // The wheel over the board changes the size, over a value that one.
-        let wheel = |ui: &mut PlayerUi, x: f32, y: f32, delta: f32, now: f64| ui.event(UiEvent::Wheel { x, y, delta, mods: m }, &st, &d, now);
-        assert!(wheel(&mut ui, 80.0, 90.0, 1.0, 2.1).contains(&tf(1.35, 0.85, 1.0)));
-        assert!(wheel(&mut ui, val.1.cx(), val.1.cy(), -1.0, 2.2).contains(&tf(1.3, 0.8, 1.0)));
+        let mut s3 = st.clone();
+        ui.event(UiEvent::Wheel { x: 80.0, y: 90.0, delta: 1.0, mods: m }, &s3, &d, 2.1);
+        glide(&mut ui, &mut s3, &d, 2.1);
+        assert!((s3.video_zoom - 1.3 * 0.05f64.exp()).abs() < 1e-3 && s3.video_scale_x == 0.85, "{s3:?}");
+        let mut s3 = st.clone();
+        ui.event(UiEvent::Wheel { x: val.1.cx(), y: val.1.cy(), delta: -1.0, mods: m }, &s3, &d, 4.2);
+        glide(&mut ui, &mut s3, &d, 4.2);
+        assert!((s3.video_scale_x - 0.85 * (-0.05f64).exp()).abs() < 1e-3 && s3.video_zoom == 1.3, "{s3:?}");
         // Arrow keys skip what is for the mouse.
         key(&mut ui, 0x28, 0xE050, &st, &d, 2.3);
         assert!(key(&mut ui, 0x27, 0xE04D, &st, &d, 2.4).contains(&tf(1.3, 0.9, 1.0)));
@@ -3173,16 +3250,92 @@ mod tests {
         down(&mut ui, &st, rst.1, 2.6);
         let out = up(&mut ui, &st, rst.1, 2.65);
         assert!(out.contains(&tf(1.0, 1.0, 1.0)));
-        assert!(out.iter().any(|c| matches!(c, Command::UpdateSettings { settings } if settings.video_fit == "fit")), "{out:?}");
+        assert!(!out.iter().any(|c| matches!(c, Command::UpdateSettings { .. })), "the preset stays: {out:?}");
+        // A preset ends what was changed by hand.
+        let out = {
+            let mut o = Vec::new();
+            ui.s.activate(Id::Row(G_FIT, 2), &st, &d, 2.7, &mut o);
+            o
+        };
+        assert!(out.contains(&tf(1.0, 1.0, 1.0)));
+        assert!(out.iter().any(|c| matches!(c, Command::UpdateSettings { settings } if settings.video_fit == "stretch")), "{out:?}");
+    }
 
-        // Touchpad pinch (small steps with Ctrl) and Ctrl+wheel on the film.
-        let mut st2 = playing();
-        let out = ui.event(UiEvent::Wheel { x: 600.0, y: 200.0, delta: 0.20, mods: Modifiers::CTRL }, &st2, &d, 3.5);
-        assert!(out.contains(&tf(1.05, 1.0, 1.0)), "{out:?}");
-        assert!(!out.iter().any(|c| matches!(c, Command::SetVolume { .. })));
-        st2.video_zoom = 1.05;
-        let out = ui.event(UiEvent::Wheel { x: 600.0, y: 200.0, delta: -1.0, mods: Modifiers::CTRL }, &st2, &d, 3.6);
-        assert!(out.contains(&tf(1.0, 1.0, 1.0)), "{out:?}");
+    #[test]
+    fn the_wheel_and_a_pinch_zoom_without_steps() {
+        let (s, k) = (Settings::default(), Keymap::default_keymap());
+        let d = data(&s, &k, 1);
+        let mut st = playing();
+        let mut ui = PlayerUi::with_font(None);
+        let wheel = |ui: &mut PlayerUi, st: &PlayerState, delta: f32, now: f64| {
+            let out = ui.event(UiEvent::Wheel { x: 600.0, y: 200.0, delta, mods: Modifiers::CTRL }, st, &d, now);
+            assert!(!out.iter().any(|c| matches!(c, Command::SetVolume { .. })));
+        };
+        // One notch is a way of many small steps, always in the same direction.
+        wheel(&mut ui, &st, 1.0, 1.0);
+        let way = glide(&mut ui, &mut st, &d, 1.0);
+        assert!(way.len() > 8, "{way:?}");
+        let mut last = 1.0;
+        for w in &way {
+            assert!(w[0] > last && w[0] - last < 0.02 && w[1..] == [1.0, 1.0], "{way:?}");
+            last = w[0];
+        }
+        assert!((st.video_zoom - 0.05f64.exp()).abs() < 1e-3);
+        assert!(ui.event(UiEvent::Tick, &st, &d, 9.0).is_empty(), "then it is quiet");
+        // Two notches back: the first one ends near 100 %, the second goes on.
+        for _ in 0..2 {
+            wheel(&mut ui, &st, -1.0, 10.0);
+        }
+        glide(&mut ui, &mut st, &d, 10.0);
+        assert!(st.video_zoom < 1.0 && st.video_zoom > 0.94, "a second notch goes on: {}", st.video_zoom);
+        // A pinch follows the fingers to any size.
+        for _ in 0..20 {
+            ui.event(UiEvent::Pinch { ratio: 1.0173 }, &st, &d, 20.0);
+        }
+        glide(&mut ui, &mut st, &d, 20.1);
+        let z = st.video_zoom;
+        assert!(z > 1.0 && ((z * 100.0).fract() > 0.01), "{z}");
+        // Another film, or another hand on the picture: the way ends.
+        wheel(&mut ui, &st, 1.0, 30.0);
+        st.video_zoom = 1.6;
+        assert!(glide(&mut ui, &mut st, &d, 30.0).is_empty());
+        assert_eq!(st.video_zoom, 1.6);
+    }
+
+    #[test]
+    fn speed_is_dragged_wheeled_and_clicked_back() {
+        let (s, k) = (Settings::default(), Keymap::default_keymap());
+        let d = data(&s, &k, 1);
+        let mut st = playing();
+        let mut ui = PlayerUi::with_font(None);
+        let (bar, btn) = (R::new(600.0, 600.0, 116.0, 28.0), R::new(716.0, 594.0, 50.0, 40.0));
+        ui.s.hits = vec![Hit { r: bar, id: Id::SpeedSlider, focus: false }, Hit { r: btn, id: Id::SpeedBtn, focus: true }];
+        ui.s.speed_geom = Some((610.0, 706.0));
+        let (l, m) = (MouseButton::Left, Modifiers::NONE);
+        ui.event(UiEvent::MouseMove { x: btn.cx(), y: btn.cy() }, &st, &d, 1.0);
+        assert!(ui.s.speed_hover, "pointing at the number opens the slider");
+        let out = ui.event(UiEvent::MouseDown { x: 706.0, y: 614.0, button: l, mods: m }, &st, &d, 1.1);
+        assert!(out.contains(&Command::SetSpeed { speed: 2.0 }), "{out:?}");
+        st.speed = 2.0;
+        // The drag goes on outside the track; 1x holds on a little.
+        let out = ui.event(UiEvent::MouseMove { x: 661.0, y: 500.0 }, &st, &d, 1.2);
+        assert!(out.contains(&Command::SetSpeed { speed: 1.0 }), "{out:?}");
+        let out = ui.event(UiEvent::MouseMove { x: 100.0, y: 500.0 }, &st, &d, 1.3);
+        assert!(out.contains(&Command::SetSpeed { speed: 0.5 }), "{out:?}");
+        ui.event(UiEvent::MouseUp { x: 100.0, y: 500.0, button: l, mods: m }, &st, &d, 1.4);
+        assert!(!ui.s.speed_drag && !ui.s.speed_hover);
+        // Wheel over it: the speed, not the volume.
+        st.speed = 1.5;
+        let out = ui.event(UiEvent::Wheel { x: btn.cx(), y: btn.cy(), delta: 1.0, mods: m }, &st, &d, 2.0);
+        assert!(out.contains(&Command::SetSpeed { speed: 1.6 }) && !out.iter().any(|c| matches!(c, Command::SetVolume { .. })), "{out:?}");
+        // A click on the number: 1x, and the next one back.
+        let click = |ui: &mut PlayerUi, st: &PlayerState, now: f64| {
+            ui.event(UiEvent::MouseDown { x: btn.cx(), y: btn.cy(), button: l, mods: m }, st, &d, now);
+            ui.event(UiEvent::MouseUp { x: btn.cx(), y: btn.cy(), button: l, mods: m }, st, &d, now + 0.05)
+        };
+        assert!(click(&mut ui, &st, 3.0).contains(&Command::SetSpeed { speed: 1.0 }));
+        st.speed = 1.0;
+        assert!(click(&mut ui, &st, 4.0).contains(&Command::SetSpeed { speed: 1.5 }));
     }
 
     #[test]
