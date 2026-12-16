@@ -48,6 +48,7 @@ fn status(u: &UpdateView) -> String {
             s => format!("Update available  \u{00B7}  {}", s),
         },
         UpdatePhase::Downloading(f) => format!("Downloading {}%", (f.clamp(0.0, 1.0) * 100.0).round()),
+        UpdatePhase::Ready if u.other_open => "Ready, close the other player window first".into(),
         UpdatePhase::Ready => "Ready, installs when you close the player".into(),
         UpdatePhase::Installing => "Installing\u{2026}".into(),
         UpdatePhase::Failed(m) => m.clone(),

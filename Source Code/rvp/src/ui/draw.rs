@@ -128,9 +128,6 @@ impl S {
     /// Timers that need a wake-up while nothing animates.
     fn schedule(&mut self, st: &PlayerState, data: &UiData, c: &Clock) {
         let now = c.now;
-        if let Some(t) = self.pending_click {
-            c.wake_at(t);
-        }
         if self.chrome_on && st.is_playing() {
             c.wake_at(self.last_act + 2.5);
         }
@@ -810,6 +807,8 @@ impl S {
             self.speed_txt.prev.clear();
         }
         let speed_w = speed_text_w(p, &speed_s);
+        // A window that became too small for the button has the slider in More.
+        self.speed_on &= eq_w >= if music { 470.0 } else { 600.0 };
         let ss_w = self.speed_width(c);
 
         let right_items = [

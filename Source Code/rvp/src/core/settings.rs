@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::command::clamp_volume;
 use crate::core::music::PlayMode;
 use crate::core::paths::{data_dir, write_atomic};
+use crate::core::shared;
 
 pub const SETTINGS_VERSION: u32 = 2;
 pub const SETTINGS_FILE_NAME: &str = "settings.json";
@@ -46,6 +47,8 @@ pub struct Settings {
     pub always_on_top: bool,
     pub last_open_folder: Option<String>,
     pub window_bounds: Option<WindowBounds>,
+    /// Music opens in its own, smaller window.
+    pub music_window_bounds: Option<WindowBounds>,
     /// Resize the window height to the video shape on open (normal windows only).
     pub fit_window_to_video: bool,
     /// One of `VIDEO_FITS`.
@@ -88,6 +91,7 @@ impl Default for Settings {
             always_on_top: false,
             last_open_folder: None,
             window_bounds: None,
+            music_window_bounds: None,
             fit_window_to_video: true,
             video_fit: VIDEO_FITS[0].to_string(),
             ambient_bars: true,
@@ -133,11 +137,19 @@ impl Settings {
         }
         self.subtitle_back_opacity = self.subtitle_back_opacity.clamp(10, 100);
         self.subtitle_distance = if self.subtitle_distance.is_finite() { self.subtitle_distance.clamp(0.0, MAX_SUBTITLE_DISTANCE) } else { 4.0 };
-        if let Some(ref mut wb) = self.window_bounds {
-            if wb.width < 320 || wb.height < 200 {
-                self.window_bounds = None;
+        for bounds in [&mut self.window_bounds, &mut self.music_window_bounds] {
+            if bounds.is_some_and(|b| b.width < 320 || b.height < 200) {
+                *bounds = None;
             }
         }
+    }
+
+    pub fn bounds(&self, music: bool) -> Option<WindowBounds> {
+        if music { self.music_window_bounds } else { self.window_bounds }
+    }
+
+    pub fn set_bounds(&mut self, music: bool, bounds: WindowBounds) {
+        *(if music { &mut self.music_window_bounds } else { &mut self.window_bounds }) = Some(bounds);
     }
 }
 
@@ -167,8 +179,29 @@ impl SettingsStore {
             .ok()
             .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
             .unwrap_or_default();
+        if let Ok(text) = serde_json::to_string_pretty(&settings) {
+            shared::set_known(&path, text);
+        }
         settings.sanitize();
         Self { path, settings }
+    }
+
+    /// The other window saved settings: what it changed, except what belongs to this window (sound off, the picture
+    /// size of the open film, the place of the window).
+    pub fn changed_elsewhere(&mut self, music: bool) -> Option<Settings> {
+        let mut next: Settings = serde_json::from_str(&fs::read_to_string(&self.path).ok()?).ok()?;
+        next.sanitize();
+        let mine = &self.settings;
+        next.muted = mine.muted;
+        next.video_fit = mine.video_fit.clone();
+        next.last_open_folder = mine.last_open_folder.clone();
+        if music {
+            next.music_window_bounds = mine.music_window_bounds;
+        } else {
+            next.window_bounds = mine.window_bounds;
+        }
+        shared::set_known(&self.path, serde_json::to_string_pretty(&next).ok()?);
+        (next != self.settings).then_some(next)
     }
 
     pub fn path(&self) -> &Path {
@@ -300,6 +333,38 @@ mod tests {
         let reloaded = SettingsStore::load_from_dir(&dir);
         assert_eq!(store.get(), reloaded.get());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn films_and_music_have_their_own_window() {
+        let at = |width, height| WindowBounds { x: 10, y: 10, width, height, maximized: false };
+        let mut s = Settings::default();
+        s.set_bounds(false, at(1280, 720));
+        s.set_bounds(true, at(480, 600));
+        assert_eq!((s.bounds(false), s.bounds(true)), (Some(at(1280, 720)), Some(at(480, 600))));
+        // Settings of 1.3 have no music window yet.
+        let old: Settings = serde_json::from_str(r#"{"window_bounds":{"x":10,"y":10,"width":1280,"height":720}}"#).unwrap();
+        assert_eq!((old.bounds(false), old.bounds(true)), (Some(at(1280, 720)), None));
+    }
+
+    #[test]
+    fn two_windows_do_not_undo_each_others_settings() {
+        let dir = make_temp_dir("two_windows");
+        let (mut film, mut music) = (SettingsStore::load_from_dir(&dir), SettingsStore::load_from_dir(&dir));
+        let path = film.path().to_path_buf();
+        // Both live in one process here, so each turn restores what that process knew.
+        let start = serde_json::to_string_pretty(film.get()).unwrap();
+        film.get_mut().theme_id = "sage".into();
+        film.get_mut().muted = true;
+        shared::save(&path, &film.serialize_bytes().unwrap()).unwrap();
+        shared::set_known(&path, start);
+        music.get_mut().music_volume = 40.0;
+        shared::save(&path, &music.serialize_bytes().unwrap()).unwrap();
+        let both = SettingsStore::load_from_dir(&dir);
+        assert_eq!((both.get().theme_id.as_str(), both.get().music_volume, both.get().muted), ("sage", 40.0, true));
+        let next = music.changed_elsewhere(true).unwrap();
+        assert_eq!((next.theme_id.as_str(), next.muted), ("sage", false), "sound off stays with its window");
         let _ = fs::remove_dir_all(&dir);
     }
 

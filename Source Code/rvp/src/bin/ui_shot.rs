@@ -1157,6 +1157,7 @@ fn scenes() -> Vec<(&'static str, fn(&mut Renderer) -> ())> {
                     version: "0.3.0".into(),
                     notes: ["Music player with covers and lyrics", "Smooth zoom by pinch or Ctrl+wheel", "New picture size panel and speed slider", "Each video keeps its size, speed, volume"].map(String::from).to_vec(),
                     size: 612 * 1024,
+                    other_open: false,
                 };
                 s.w.movie();
                 s.w.st.paused = false;
@@ -1193,7 +1194,7 @@ fn scenes() -> Vec<(&'static str, fn(&mut Renderer) -> ())> {
             s.w.st.speed = 1.25;
             s.run(1.0);
             s.shot_crop("07_speed_a_closed", Some(R::new(840.0, 600.0, 440.0, 120.0)));
-            s.hover(Id::SpeedBtn);
+            s.click(Id::SpeedBtn);
             s.run(0.1);
             s.shot_crop("07_speed_b_opening", Some(R::new(840.0, 600.0, 440.0, 120.0)));
             s.run(1.0);
@@ -1211,18 +1212,16 @@ fn scenes() -> Vec<(&'static str, fn(&mut Renderer) -> ())> {
             s.shot_crop("07_speed_e_slow", Some(R::new(840.0, 600.0, 440.0, 120.0)));
             s.ev(UiEvent::MouseUp { x: x0, y: y - 200.0, button: MouseButton::Left, mods: Modifiers::NONE });
             s.move_to(x0, y - 200.0);
+            s.click(Id::SpeedBtn);
             s.run(1.0);
             s.shot_crop("07_speed_f_closed", Some(R::new(840.0, 600.0, 440.0, 120.0)));
             assert!(s.ui.rect_of(Id::SpeedSlider).is_none());
-            s.click(Id::SpeedBtn);
-            s.run(0.3);
-            assert_eq!(s.w.st.speed, 1.0);
             // The smallest window that has the button: the time makes way.
             let mut s = Sim::new(r, 610.0, 400.0);
             s.w.movie();
             s.run(1.0);
             s.shot("07_speed_g_small");
-            s.hover(Id::SpeedBtn);
+            s.click(Id::SpeedBtn);
             s.run(0.8);
             s.shot("07_speed_h_small_open");
             s.hover(Id::VolIcon);
@@ -1231,7 +1230,7 @@ fn scenes() -> Vec<(&'static str, fn(&mut Renderer) -> ())> {
             let mut s = Sim::new(r, 480.0, 560.0);
             s.w.song(0, true);
             s.run(1.0);
-            s.hover(Id::SpeedBtn);
+            s.click(Id::SpeedBtn);
             s.run(0.8);
             s.shot("07_speed_j_music");
         }),

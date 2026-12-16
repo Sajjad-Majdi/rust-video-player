@@ -10,6 +10,7 @@ pub mod playlist;
 pub mod release;
 pub mod resume;
 pub mod settings;
+pub mod shared;
 pub mod spectrum;
 pub mod state;
 pub mod subfile;

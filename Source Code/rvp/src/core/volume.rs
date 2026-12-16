@@ -1,4 +1,3 @@
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -46,7 +45,7 @@ impl VolumeStore {
     }
 
     pub fn load_from_path(path: PathBuf) -> Self {
-        let mut entries = fs::read_to_string(&path)
+        let mut entries = crate::core::shared::read(&path)
             .ok()
             .and_then(|text| serde_json::from_str::<VolumeFile>(&text).ok())
             .map(|f| f.entries)
@@ -179,6 +178,7 @@ fn unix_now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);

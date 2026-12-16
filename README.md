@@ -8,6 +8,8 @@ and plays with [libmpv](https://mpv.io).
 - Plays mp4, mkv, webm, avi, mov and more: H.264, HEVC, VP9 and AV1, with hardware decoding.
 - Music too: mp3, m4a, flac, ogg, opus, wav, wma and more, on its own page with the cover, the real sound of the song and
   its lyrics (`.lrc`). One button switches between repeat all, repeat one and shuffle. The media keys of Windows work.
+- One window for films and one for music, both at the same time, each with its own size.
+- Play, pause, previous, next and the volume (wheel) from the taskbar icon.
 - The film owns the window. The controls float over it and go away while you watch.
 - Continue watching: the start screen lists your last films, and each one opens where you left it.
 - Subtitle look: size, colour, background, opacity and distance from the edge.
@@ -49,10 +51,10 @@ The files are not code-signed, so Windows SmartScreen may warn on the first star
 
 | Key | Action |
 |---|---|
-| Space or K | Play / pause |
-| Left, Right | 5 seconds back / forward |
+| Space, K or a click | Play / pause |
+| Left, Right or the side buttons of the mouse | 5 seconds back / forward |
 | Up, Down or the wheel | Volume (up to 200 %) |
-| Enter, F11 or double click | Full screen |
+| Enter or F11 | Full screen |
 | N, P | Next / previous file |
 | `[`, `]` | Slower / faster |
 | Pinch or Ctrl+wheel | Zoom the picture |

@@ -468,7 +468,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
         title: "Mouse",
         rows: &[
             row("Play / pause", &["Click"], &[]),
-            row("Full screen", &["Double-click"], &[]),
+            row("Back / forward 5 s", &["Side buttons"], &[]),
             row("Volume", &["Wheel"], &[]),
             row("Zoom in / out", &["Pinch", "Ctrl+Wheel"], &[]),
             row("Back / forward 5 s", &["Wheel on seek bar"], &[]),

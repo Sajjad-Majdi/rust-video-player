@@ -107,6 +107,8 @@ pub struct UpdateView {
     pub notes: Vec<String>,
     /// Bytes this PC will really download (the small update when the engine is unchanged).
     pub size: u64,
+    /// Ready, but the other window (films or music) is still open.
+    pub other_open: bool,
 }
 
 /// One online subtitle result as the UI shows it.
@@ -195,6 +197,8 @@ pub enum UiEvent {
     DoubleClick { x: f32, y: f32, button: MouseButton },
     /// `delta` in wheel notches (+1.0 = one notch away from the user / up).
     Wheel { x: f32, y: f32, delta: f32, mods: Modifiers },
+    /// The back / forward button at the side of a mouse.
+    SideButton { forward: bool },
     /// Two fingers on a touchpad: how many times farther apart than at the last event.
     Pinch { ratio: f32 },
     /// Win32 virtual-key code and hardware scan code (physical key), so shortcuts work on any layout.

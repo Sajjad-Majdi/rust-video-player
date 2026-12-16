@@ -5,11 +5,13 @@ pub use rust_video_player::core;
 mod app;
 mod engine;
 mod engine_fetch;
+mod instance;
 mod music;
 mod pipe;
 mod registry;
 mod smtc;
 mod subs;
+mod taskbar;
 mod touchpad;
 mod ui;
 mod ui_api;
@@ -17,25 +19,12 @@ mod ui_host;
 mod update;
 
 use std::env;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process;
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WPARAM,
-};
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, SendMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, WM_COPYDATA,
-};
-
-const SINGLE_INSTANCE_MUTEX: &str = r"Local\RustVideoPlayer.SingleInstance.v1";
 
 fn make_ui() -> Box<dyn ui_api::Ui> {
     Box::new(ui::PlayerUi::new())
@@ -99,79 +88,6 @@ fn parse_cli() -> CliArgs {
     args
 }
 
-struct InstanceGuard(HANDLE);
-
-impl Drop for InstanceGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() && !self.0.0.is_null() {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-fn try_acquire_single_instance() -> Option<InstanceGuard> {
-    let wide = to_wide_null(SINGLE_INSTANCE_MUTEX);
-    let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }.ok()?;
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        None
-    } else {
-        Some(InstanceGuard(handle))
-    }
-}
-
-fn handoff_to_running_instance(path: Option<&PathBuf>) {
-    let class_w = to_wide_null(app::MAIN_WINDOW_CLASS);
-    // The first instance may own the mutex but not have its window yet (two quick opens): wait up to ~3 s.
-    let mut existing = None;
-    for _ in 0..30 {
-        if let Ok(h) = unsafe { FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR::null()) } {
-            if !h.0.is_null() {
-                existing = Some(h);
-                break;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let Some(existing) = existing else {
-        return;
-    };
-    // This (new) process holds the foreground right, so it brings the old window forward.
-    unsafe {
-        if IsIconic(existing).as_bool() {
-            let _ = ShowWindow(existing, SW_RESTORE);
-        }
-        let _ = SetForegroundWindow(existing);
-    }
-    if let Some(p) = path {
-        // A relative path would be resolved against the other process's folder.
-        let abs = std::path::absolute(p).unwrap_or_else(|_| p.clone());
-        let utf8 = abs.to_string_lossy();
-        let bytes = utf8.as_bytes();
-        let cds = COPYDATASTRUCT {
-            dwData: app::COPYDATA_OPEN_PATH,
-            cbData: bytes.len() as u32,
-            lpData: bytes.as_ptr() as *mut std::ffi::c_void,
-        };
-        unsafe {
-            SendMessageW(
-                existing,
-                WM_COPYDATA,
-                Some(WPARAM(0)),
-                Some(LPARAM(&cds as *const COPYDATASTRUCT as isize)),
-            );
-        }
-    }
-}
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-}
-
 fn main() {
     let cli = parse_cli();
 
@@ -187,30 +103,30 @@ fn main() {
         process::exit(engine_fetch::run(cli.silent));
     }
 
-    // Isolated test runs (`--hidden` or `RVP_PIPE`) bypass the global single-instance lock.
+    // Isolated test runs (`--hidden` or `RVP_PIPE`) bypass the rule of one window per kind.
     let isolated_test = cli.hidden || env::var_os(pipe::PIPE_ENV).is_some_and(|v| !v.is_empty());
-    let _instance_guard = if isolated_test {
-        None
-    } else {
-        let mut guard = try_acquire_single_instance();
-        if guard.is_none() && cli.after_update {
+    let music = cli.path.as_deref().is_some_and(core::paths::is_audio_path);
+    if instance::join(isolated_test) {
+        let path = cli.path.as_deref();
+        if music && path.is_some_and(instance::film_takes_sound) {
+            process::exit(0);
+        }
+        let mut mine = instance::claim(music);
+        if !mine && cli.after_update {
             // Briefly wait if the old process is still tearing down right after an update.
             for _ in 0..40 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
-                guard = try_acquire_single_instance();
-                if guard.is_some() {
+                mine = instance::claim(music);
+                if mine {
                     break;
                 }
             }
         }
-        match guard {
-            Some(g) => Some(g),
-            None => {
-                handoff_to_running_instance(cli.path.as_ref());
-                process::exit(0);
-            }
+        if !mine {
+            instance::hand_off(path, music);
+            process::exit(0);
         }
-    };
+    }
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -228,7 +144,7 @@ fn main() {
     };
 
     // OLE drag and drop is registered after the window shows.
-    let exit_code = app::run(cli.path, cli.hidden, cli.after_update, make_ui(), mpv_api_rx);
+    let exit_code = app::run(cli.path, music, cli.hidden, cli.after_update, make_ui(), mpv_api_rx);
     app::finish_disk_writes();
     process::exit(exit_code);
 }

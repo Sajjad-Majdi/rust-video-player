@@ -1,6 +1,5 @@
 //! How each film was watched last: picture size and speed. Only films that differ from the normal way are kept.
 
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -70,7 +69,7 @@ pub struct LookStore {
 impl LookStore {
     pub fn load_from_dir(dir: &Path) -> Self {
         let path = dir.join(LOOKS_FILE_NAME);
-        let file: File = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let file: File = crate::core::shared::read(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let entries = file.entries.into_iter().filter(|e| !e.path_key.is_empty()).map(|e| Entry { look: e.look.clean(), ..e }).collect();
         Self { path, entries, dirty: false }
     }
@@ -122,6 +121,7 @@ impl LookStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn each_film_keeps_its_own_picture_and_speed() {

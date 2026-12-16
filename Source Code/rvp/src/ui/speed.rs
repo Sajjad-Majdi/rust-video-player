@@ -1,4 +1,4 @@
-//! Speed: the button in the bar opens to a slider under the pointer, like the volume does. 1x is in the middle.
+//! Speed: the button in the bar opens to a slider with a click, and closes with the next one. 1x is in the middle.
 
 use super::anim::Clock;
 use super::gfx::{P, W_REG, W_SEMI};
@@ -29,16 +29,6 @@ fn tenth(v: f64) -> f64 {
 }
 
 impl S {
-    /// Back to 1x, and from 1x to the speed before that.
-    pub(super) fn speed_click(&mut self, st: &PlayerState, out: &mut Vec<Command>) {
-        if (st.speed - 1.0).abs() > 0.001 {
-            self.speed_back = st.speed;
-            out.push(Command::SetSpeed { speed: 1.0 });
-        } else if self.speed_back != 1.0 {
-            out.push(Command::SetSpeed { speed: self.speed_back });
-        }
-    }
-
     pub(super) fn speed_from_x(&mut self, x: f32, st: &PlayerState, out: &mut Vec<Command>) {
         let Some((x0, x1)) = self.speed_geom.filter(|g| g.1 > g.0) else { return };
         let v = speed_at((x - x0) / (x1 - x0));
@@ -64,25 +54,12 @@ impl S {
     }
 
     pub(super) fn hover_speed(&mut self, id: Id, now: f64) {
-        let on = matches!(id, Id::SpeedBtn | Id::SpeedSlider);
-        if on != self.speed_hover {
-            self.speed_hover = on;
-            if !on {
-                self.speed_left_at = now;
-            }
-        }
         self.speed_knob.out(if matches!(id, Id::SpeedSlider | Id::SpeedRow) || self.speed_drag { 1.0 } else { 0.0 }, now, 0.15);
     }
 
-    /// Width of the slider in the bar now. It closes a moment after the pointer left.
+    /// Width of the slider in the bar now.
     pub(super) fn speed_width(&mut self, c: &Clock) -> f32 {
-        let left = self.speed_left_at + 0.4;
-        let in_bar = self.speed_drag && self.pop.is_none();
-        let open = self.speed_hover || in_bar || c.now < left;
-        if open && !self.speed_hover && !in_bar {
-            c.wake_at(left);
-        }
-        self.speed_open.out(if open { 1.0 } else { 0.0 }, c.now, 0.25);
+        self.speed_open.out(if self.speed_on { 1.0 } else { 0.0 }, c.now, 0.25);
         SLIDER_W * self.speed_open.get(c)
     }
 

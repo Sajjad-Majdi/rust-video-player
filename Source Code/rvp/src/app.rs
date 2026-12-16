@@ -15,10 +15,12 @@ use rust_video_player::core::command::{clamp_speed, clamp_video_scale, clamp_vol
 use rust_video_player::core::keymap::Modifiers;
 use rust_video_player::core::paths::{
     data_dir, display_title, is_audio_path, is_subtitle_path, is_video_path, normalize_path_key,
-    prune_cache_dir, shader_cache_dir, subtitle_cache_dir, write_atomic, AUDIO_EXTENSIONS,
+    prune_cache_dir, shader_cache_dir, subtitle_cache_dir, AUDIO_EXTENSIONS,
     SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS,
 };
 use rust_video_player::core::playlist::natural_cmp_ci;
+use rust_video_player::core::settings::SETTINGS_FILE_NAME;
+use rust_video_player::core::shared;
 use rust_video_player::core::resume::MUSIC_RESUME_MIN_DURATION;
 use rust_video_player::core::subtitles::{
     choose_external_sub, detect_language_from_filename, discover_external_audio, discover_external_subtitles, prepare_utf8_subtitle_file,
@@ -56,6 +58,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
     TRACKMOUSEEVENT, VK_CONTROL, VK_F4, VK_MENU, VK_SHIFT, VK_SPACE,
 };
+use windows::Win32::UI::Shell::THBN_CLICKED;
+use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
 use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY, WM_NCMOUSELEAVE};
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE};
@@ -99,12 +103,14 @@ use crate::engine::ffi::{LoadError, MpvApi};
 use crate::engine::{EngineError, EngineEvent, MpvEngine};
 use crate::music::{MusicEvent, MusicService};
 use crate::pipe::{PipeCommand, PipeServer};
+use crate::instance;
 use crate::registry;
 use crate::smtc::{SmtcAction, SmtcService, SmtcUpdate};
 use crate::subs::providers::{normalize_iso_lang, normalize_langs};
 use crate::subs::{
     pick_suggestion_index, should_suggest_for_video, CachedSearch, SubsEvent, SubsService,
 };
+use crate::taskbar::{self, Taskbar};
 use crate::touchpad::Touchpad;
 use crate::ui_api::{
     HitZone, MouseButton, MusicView, OnlineSubs, PaintResult, RecentItem, SearchState, SyncState, Ui, UiData,
@@ -116,6 +122,8 @@ use crate::update::{AfterUpdateState, UpdateEvent, UpdateService};
 pub const MAIN_WINDOW_CLASS: &str = "RustVideoPlayerMainWindow";
 const VIDEO_WINDOW_CLASS: &str = "RustVideoPlayerVideoChild";
 pub const COPYDATA_OPEN_PATH: usize = 0x5256_5031; // "RVP1"
+/// A sound file for the open film; answered with 1 when the film takes it.
+pub const COPYDATA_OFFER_SOUND: usize = 0x5256_5032;
 
 const WM_APP_MPV_WAKEUP: u32 = WM_APP + 1;
 const WM_APP_SCAN_READY: u32 = WM_APP + 2;
@@ -128,6 +136,13 @@ const WM_APP_SUBS_EVENT: u32 = WM_APP + 6;
 const WM_APP_UPDATE_EVENT: u32 = WM_APP + 7;
 const WM_APP_MUSIC_EVENT: u32 = WM_APP + 8;
 const WM_APP_SMTC_EVENT: u32 = WM_APP + 9;
+/// The other window (films or music) saved settings.
+const WM_APP_SETTINGS: u32 = WM_APP + 10;
+/// The wheel over our taskbar button, in notches.
+pub const WM_APP_TASKBAR_WHEEL: u32 = WM_APP + 11;
+const WM_XBUTTONDOWN: u32 = 0x020B;
+const WM_XBUTTONUP: u32 = 0x020C;
+const WM_XBUTTONDBLCLK: u32 = 0x020D;
 
 const TIMER_UI_WAKE: usize = 1;
 /// Once after the maximize animation: drop the frame styles, the sign of real full screen for other programs.
@@ -143,9 +158,13 @@ const MIN_WIDTH_DIP: f32 = 480.0;
 const MIN_HEIGHT_DIP: f32 = 270.0;
 const DEFAULT_WIDTH_DIP: f32 = 960.0;
 const DEFAULT_HEIGHT_DIP: f32 = 540.0;
+/// Music starts in the narrowest window, high enough for the cover, the sound picture and the bar.
+const MUSIC_SIZE_DIP: (f32, f32) = (MIN_WIDTH_DIP, 600.0);
 const MAX_RECENTS: usize = 6;
 
 // Win32 WM_APPCOMMAND media key identifiers.
+const APPCMD_BROWSER_BACKWARD: u16 = 1;
+const APPCMD_BROWSER_FORWARD: u16 = 2;
 const APPCMD_MEDIA_NEXTTRACK: u16 = 11;
 const APPCMD_MEDIA_PREVIOUSTRACK: u16 = 12;
 const APPCMD_MEDIA_STOP: u16 = 13;
@@ -213,6 +232,11 @@ struct ScanResult {
 
 struct App {
     hwnd: HWND,
+    /// This process is the music window, not the film window.
+    music_window: bool,
+    /// The file went to the window of the other kind.
+    handed_off: bool,
+    taskbar: Taskbar,
     video_hwnd: HWND,
     hidden: bool,
     clock: MonotonicClock,
@@ -304,10 +328,14 @@ struct App {
 
 enum DiskJob {
     Write(PathBuf, Vec<u8>),
+    /// Post a message to the window after the writes before it.
+    Post(isize, u32),
     Flush(mpsc::SyncSender<()>),
 }
 
 static DISK: OnceLock<mpsc::Sender<DiskJob>> = OnceLock::new();
+/// Settings on their way to the disk.
+static SETTINGS_QUEUED: AtomicU32 = AtomicU32::new(0);
 
 /// One background thread writes settings, resume points and playlist orders, in order.
 /// A flushed write takes 10 to 40 ms, too long for the UI thread (it ran on every pause).
@@ -318,8 +346,17 @@ fn disk_job(job: DiskJob) {
             for job in rx {
                 match job {
                     DiskJob::Write(path, bytes) => {
-                        let _ = write_atomic(&path, &bytes);
+                        let saved = shared::save(&path, &bytes).unwrap_or(false);
+                        if path.file_name().is_some_and(|n| n == SETTINGS_FILE_NAME) {
+                            SETTINGS_QUEUED.fetch_sub(1, Ordering::AcqRel);
+                            if saved {
+                                instance::post_to_other(WM_APP_SETTINGS);
+                            }
+                        }
                     }
+                    DiskJob::Post(hwnd, msg) => unsafe {
+                        let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), msg, WPARAM(0), LPARAM(0));
+                    },
                     DiskJob::Flush(done) => {
                         let _ = done.send(());
                     }
@@ -343,8 +380,49 @@ pub fn finish_disk_writes() {
 impl App {
     fn save_settings_now(&mut self) {
         if let Ok(bytes) = self.settings_store.serialize_bytes() {
+            SETTINGS_QUEUED.fetch_add(1, Ordering::AcqRel);
             disk_job(DiskJob::Write(self.settings_store.path().to_path_buf(), bytes));
         }
+    }
+
+    /// Takes over what the other window changed in the settings (theme, subtitles, volume of new films...).
+    fn take_shared_settings(&mut self) {
+        self.flush_settings();
+        if SETTINGS_QUEUED.load(Ordering::Acquire) > 0 {
+            // Our own change goes to the disk first.
+            disk_job(DiskJob::Post(self.hwnd.0 as isize, WM_APP_SETTINGS));
+        } else if let Some(next) = self.settings_store.changed_elsewhere(self.music_window) {
+            self.apply_updated_settings(next);
+        }
+    }
+
+    /// This process owns the only window. Updates replace the exe, so they wait for that.
+    fn alone(&self) -> bool {
+        !instance::joined() || instance::find(!self.music_window).is_none()
+    }
+
+    /// An empty window takes a file of the other kind: it becomes that window, with its own place, size and icon.
+    fn become_kind(&mut self, music: bool) {
+        if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+            self.save_window_bounds();
+        }
+        self.music_window = music;
+        instance::mark(self.hwnd, music);
+        taskbar::set_identity(self.hwnd, music);
+        if self.state.fullscreen || unsafe { IsZoomed(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() } {
+            return;
+        }
+        let (r, _) = compute_initial_window_rect(self.settings_store.get().bounds(music), music);
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        self.last_normal_rect = r;
+        self.sync_client_size();
+    }
+
+    fn is_sound_of_open_film(&self, path: &Path) -> bool {
+        let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        is_audio_path(path) && !self.state.music && self.current_file.as_deref().is_some_and(|film| stem(path).starts_with(&stem(film)))
     }
 
     fn save_resume_now(&mut self) {
@@ -491,6 +569,7 @@ impl App {
             }
         }
         self.dirty = true;
+        self.taskbar.sync(&self.state, self.system_dark);
         count
     }
 
@@ -816,12 +895,9 @@ impl App {
             return;
         }
         // `Film.fa.mka` opened over `Film.mkv` is its sound track; every other song simply plays.
-        if is_audio_path(&input_path) && !self.state.music {
-            let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if self.current_file.as_deref().is_some_and(|film| stem(&input_path).starts_with(&stem(film))) {
-                let _ = self.add_audio_file(input_path);
-                return;
-            }
+        if self.is_sound_of_open_film(&input_path) {
+            let _ = self.add_audio_file(input_path);
+            return;
         }
         self.open_file_internal(input_path, None, false, false, OpenNav::ManualPick);
     }
@@ -850,15 +926,6 @@ impl App {
         from_after_update: bool,
         nav: OpenNav,
     ) {
-        self.pending_subs.clear();
-        self.explicit_sub_for_open = None;
-        self.pending_audio.clear();
-        self.sub_text = Default::default();
-        self.lrc = None;
-        self.music_error_before_scan = false;
-        if nav != OpenNav::Stepped {
-            self.music_last_dir_prev = false;
-        }
         // Support dropping or passing a folder: open its first video, or its first song when it has no video.
         let path = if input_path.is_dir() {
             let saved_video = self.playlist_orders.get_order_for(&input_path, false);
@@ -876,6 +943,26 @@ impl App {
             input_path
         };
 
+        let is_music = is_audio_path(&path);
+        if is_music != self.music_window {
+            if instance::joined() && (self.current_file.is_some() || !instance::claim(is_music)) {
+                instance::open_elsewhere(&path);
+                self.handed_off = true;
+                return;
+            }
+            self.become_kind(is_music);
+        }
+
+        self.pending_subs.clear();
+        self.explicit_sub_for_open = None;
+        self.pending_audio.clear();
+        self.sub_text = Default::default();
+        self.lrc = None;
+        self.music_error_before_scan = false;
+        if nav != OpenNav::Stepped {
+            self.music_last_dir_prev = false;
+        }
+
         if !from_after_update {
             self.save_current_resume(true);
             self.flush_volumes();
@@ -889,7 +976,6 @@ impl App {
             }
         }
 
-        let is_music = is_audio_path(&path);
         let was_music = self.state.music;
         let file_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let resume_pos = if start_override.is_some() {
@@ -2093,6 +2179,8 @@ impl App {
 
         for ev in events {
             match ev {
+                // With both windows open the film window has the update.
+                UpdateEvent::Offer(_) if self.music_window && !self.alone() => {}
                 UpdateEvent::Offer(offer) => {
                     if matches!(
                         self.update_view.phase,
@@ -2106,6 +2194,7 @@ impl App {
                         version: offer.version,
                         notes: offer.notes,
                         size: offer.pkg.size,
+                        other_open: false,
                     };
                     changed = true;
                 }
@@ -2146,9 +2235,10 @@ impl App {
                     }
                 }
                 UpdateEvent::Downloaded(path) => {
-                    if self.state.is_playing() {
+                    if self.state.is_playing() || !self.alone() {
                         self.update.set_ready_installer(Some(path));
                         self.update_view.phase = UpdatePhase::Ready;
+                        self.update_view.other_open = !self.alone();
                         changed = true;
                     } else {
                         launch_now = Some(path);
@@ -2227,7 +2317,7 @@ impl App {
     }
 
     fn maybe_install_ready_update(&mut self) -> bool {
-        if self.update_installing {
+        if self.update_installing || !self.alone() {
             return false;
         }
         let Some(installer) = self.update.take_ready_installer() else {
@@ -2238,7 +2328,7 @@ impl App {
     }
 
     fn maybe_launch_ready_update_on_close(&mut self) {
-        if self.update_installing {
+        if self.update_installing || !self.alone() {
             return;
         }
         let Some(installer) = self.update.take_ready_installer() else {
@@ -2924,13 +3014,8 @@ impl App {
         let w = (rect.right - rect.left).max(0) as u32;
         let h = (rect.bottom - rect.top).max(0) as u32;
         if w >= 320 && h >= 200 {
-            self.settings_store.get_mut().window_bounds = Some(WindowBounds {
-                x: rect.left,
-                y: rect.top,
-                width: w,
-                height: h,
-                maximized,
-            });
+            let bounds = WindowBounds { x: rect.left, y: rect.top, width: w, height: h, maximized };
+            self.settings_store.get_mut().set_bounds(self.music_window, bounds);
         }
         self.save_settings_now();
     }
@@ -3822,6 +3907,8 @@ impl App {
             }
             Command::UpdateInstall => {
                 if matches!(self.update_view.phase, UpdatePhase::Ready) {
+                    self.update_view.other_open = !self.alone();
+                    self.notify_state_changed();
                     let _ = self.maybe_install_ready_update();
                 } else if matches!(
                     self.update_view.phase,
@@ -3941,6 +4028,7 @@ impl App {
 /// Public entry point called from `main.rs` after CLI/single-instance/OLE/DPI setup.
 pub fn run(
     initial_path: Option<PathBuf>,
+    music_window: bool,
     hidden: bool,
     after_update: bool,
     ui: Box<dyn Ui>,
@@ -3958,8 +4046,11 @@ pub fn run(
 
     let data_root = data_dir();
     // Clean up any downloaded installer from a previous update.
-    crate::update::clean_update_dir(&data_root);
-    if after_update {
+    let alone = !instance::joined() || instance::find(!music_window).is_none();
+    if alone {
+        crate::update::clean_update_dir(&data_root);
+    }
+    if after_update && alone {
         let dir_later = data_root.clone();
         let _ = thread::Builder::new()
             .name("rvp-upd-clean".into())
@@ -3993,7 +4084,7 @@ pub fn run(
         })
     });
     let (init_rect, mut init_fullscreen) =
-        compute_initial_window_rect(bounds_override.or(settings_store.get().window_bounds));
+        compute_initial_window_rect(bounds_override.or(settings_store.get().bounds(music_window)), music_window);
     if let Some(ref a) = after_state {
         init_fullscreen = a.fullscreen;
     }
@@ -4019,6 +4110,11 @@ pub fn run(
         Ok(h) => h,
         Err(_) => return 1,
     };
+
+    instance::mark(hwnd, music_window);
+    if music_window {
+        taskbar::set_identity(hwnd, true);
+    }
 
     let mut client_rc = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut client_rc) };
@@ -4114,6 +4210,9 @@ pub fn run(
 
     let app_cell = Box::new(RefCell::new(App {
         hwnd,
+        music_window,
+        handed_off: false,
+        taskbar: Taskbar::default(),
         video_hwnd,
         hidden,
         clock: MonotonicClock::new(),
@@ -4239,7 +4338,13 @@ pub fn run(
         }
     }
 
-    if !hidden {
+    let elsewhere = unsafe { (*app_ptr).borrow() }.handed_off;
+    if elsewhere {
+        // A folder of the other kind: its window plays it, this one was never shown.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    } else if !hidden {
         unsafe {
             if !init_fullscreen {
                 let _ = ShowWindow(hwnd, SW_SHOW);
@@ -5024,6 +5129,12 @@ unsafe extern "system" fn main_wnd_proc(
 
         WM_APPCOMMAND => {
             let cmd_id = ((lparam.0 as usize >> 16) & 0x0FFF) as u16;
+            if matches!(cmd_id, APPCMD_BROWSER_BACKWARD | APPCMD_BROWSER_FORWARD) {
+                if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                    app.dispatch_ui_event(UiEvent::SideButton { forward: cmd_id == APPCMD_BROWSER_FORWARD });
+                }
+                return LRESULT(1);
+            }
             let mapped = match cmd_id {
                 APPCMD_MEDIA_PLAY_PAUSE => Some(Command::TogglePause),
                 APPCMD_MEDIA_PLAY => Some(Command::SetPaused { paused: false }),
@@ -5167,6 +5278,18 @@ unsafe extern "system" fn main_wnd_proc(
         WM_COPYDATA => {
             if lparam.0 != 0 {
                 let cds = &*(lparam.0 as *const COPYDATASTRUCT);
+                if cds.dwData == COPYDATA_OFFER_SOUND && !cds.lpData.is_null() {
+                    let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+                    let path = PathBuf::from(String::from_utf8_lossy(bytes).into_owned());
+                    if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                        if app.is_sound_of_open_film(&path) {
+                            app.pending_commands.push_back(Command::AddAudioFile { path });
+                            let _ = PostMessageW(Some(hwnd), WM_APP_RUN_COMMANDS, WPARAM(0), LPARAM(0));
+                            return LRESULT(1);
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 if cds.dwData == COPYDATA_OPEN_PATH && !cds.lpData.is_null() && cds.cbData > 0 {
                     let slice = std::slice::from_raw_parts(
                         cds.lpData as *const u8,
@@ -5266,6 +5389,53 @@ unsafe extern "system" fn main_wnd_proc(
 
         WM_APP_RUN_COMMANDS => LRESULT(0),
 
+        WM_APP_SETTINGS => {
+            if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                app.take_shared_settings();
+            } else {
+                let _ = PostMessageW(Some(hwnd), WM_APP_SETTINGS, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_TASKBAR_WHEEL => {
+            if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                if app.state.has_media() {
+                    let base = if app.state.muted { 0.0 } else { app.state.volume };
+                    let volume = clamp_volume(base + 5.0 * wparam.0 as isize as f64);
+                    let muted = app.state.muted;
+                    app.pending_commands.push_back(Command::SetVolume { volume });
+                    if muted && volume > 0.0 {
+                        app.pending_commands.push_back(Command::SetMuted { muted: false });
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_COMMAND if (wparam.0 >> 16) as u32 == THBN_CLICKED => {
+            let cmd = match (wparam.0 & 0xFFFF) as u32 {
+                taskbar::BTN_PREV => Command::Prev,
+                taskbar::BTN_NEXT => Command::Next,
+                _ => Command::TogglePause,
+            };
+            if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                app.pending_commands.push_back(cmd);
+                // It can come as a sent message: wake the loop that runs the commands.
+                let _ = PostMessageW(Some(hwnd), WM_APP_RUN_COMMANDS, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+
+        // Handled on the press; the release must not become a browser command as well.
+        WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => {
+            if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                app.dispatch_ui_event(UiEvent::SideButton { forward: (wparam.0 >> 16) & 0xFFFF == 2 });
+            }
+            LRESULT(1)
+        }
+        WM_XBUTTONUP => LRESULT(1),
+
         WM_QUERYENDSESSION => LRESULT(1),
 
         WM_ENDSESSION => {
@@ -5316,6 +5486,15 @@ unsafe extern "system" fn main_wnd_proc(
                 app.ui_host = None;
             }
             PostQuitMessage(0);
+            LRESULT(0)
+        }
+
+        _ if msg == taskbar::button_created_msg() => {
+            if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                if !app.hidden {
+                    app.taskbar.button_created(hwnd);
+                }
+            }
             LRESULT(0)
         }
 
@@ -5468,7 +5647,7 @@ fn is_window_snapped(hwnd: HWND) -> bool {
     false
 }
 
-fn compute_initial_window_rect(saved: Option<WindowBounds>) -> (RECT, bool) {
+fn compute_initial_window_rect(saved: Option<WindowBounds>, music: bool) -> (RECT, bool) {
     let primary_origin = RECT {
         left: 0,
         top: 0,
@@ -5513,12 +5692,13 @@ fn compute_initial_window_rect(saved: Option<WindowBounds>) -> (RECT, bool) {
         return (clamped, wb.maximized);
     }
 
-    // First run: 960x540 centered on primary monitor work area.
+    // First run: 960x540 (music: smaller and upright) centered on primary monitor work area.
     // DIPs -> pixels of the primary monitor (the process is per-monitor DPI aware here).
     let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96.0;
     let scale = if scale > 0.0 { scale } else { 1.0 };
-    let w = ((DEFAULT_WIDTH_DIP * scale) as i32).min(primary_work.right - primary_work.left);
-    let h = ((DEFAULT_HEIGHT_DIP * scale) as i32).min(primary_work.bottom - primary_work.top);
+    let (w, h) = if music { MUSIC_SIZE_DIP } else { (DEFAULT_WIDTH_DIP, DEFAULT_HEIGHT_DIP) };
+    let w = ((w * scale) as i32).min(primary_work.right - primary_work.left);
+    let h = ((h * scale) as i32).min(primary_work.bottom - primary_work.top);
     let x = primary_work.left + (primary_work.right - primary_work.left - w) / 2;
     let y = primary_work.top + (primary_work.bottom - primary_work.top - h) / 2;
     (

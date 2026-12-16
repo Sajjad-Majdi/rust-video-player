@@ -454,7 +454,7 @@ impl PlaylistOrderStore {
     }
 
     pub fn load_from_path(path: PathBuf) -> Self {
-        let mut entries = fs::read_to_string(&path)
+        let mut entries = crate::core::shared::read(&path)
             .ok()
             .and_then(|text| serde_json::from_str::<PlaylistOrderFile>(&text).ok())
             .map(|f| f.folders)

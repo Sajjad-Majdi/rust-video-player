@@ -427,7 +427,6 @@ pub(crate) struct S {
     pub hov: HashMap<Id, Hov>,
     pub swallow: bool,
     pub press_video: Option<(f32, f32)>,
-    pub pending_click: Option<f64>,
     pub wheel_acc: f32,
     /// Size, at which the film on the board is as wide and as high as the window.
     pub fit_edge: (f64, f64),
@@ -498,16 +497,14 @@ pub(crate) struct S {
     pub time: Swap,
     pub time_remaining: bool,
     pub speed_txt: Swap,
-    pub speed_hover: bool,
+    /// The slider beside the number is open.
+    pub speed_on: bool,
     pub speed_open: Tween,
-    pub speed_left_at: f64,
     pub speed_drag: bool,
     pub speed_knob: Tween,
     /// Place of the thumb, 0..=1.
     pub speed_disp: Tween,
     pub speed_geom: Option<(f32, f32)>,
-    /// Speed before the last click back to 1x.
-    pub speed_back: f64,
 
     // seek
     pub seek_hover: bool,
@@ -651,7 +648,6 @@ impl S {
             hov: HashMap::new(),
             swallow: false,
             press_video: None,
-            pending_click: None,
             wheel_acc: 0.0,
             fit_edge: (1.0, 1.0),
             zoom: None,
@@ -705,14 +701,12 @@ impl S {
             time: Swap::default(),
             time_remaining: false,
             speed_txt: Swap::default(),
-            speed_hover: false,
+            speed_on: false,
             speed_open: Tween::new(0.0),
-            speed_left_at: -10.0,
             speed_drag: false,
             speed_knob: Tween::new(0.0),
             speed_disp: Tween::new(0.5),
             speed_geom: None,
-            speed_back: 1.0,
             seek_hover: false,
             seek_grow: Tween::new(0.0),
             seek_drag: false,
@@ -881,6 +875,13 @@ impl S {
         self.last_act = now;
     }
 
+    /// A seek without the pointer keeps bars that are there, but never brings them up.
+    fn keep_bar(&mut self, now: f64) {
+        if self.chrome_on {
+            self.wake_bar(now);
+        }
+    }
+
     // ------------------------------------------------------------ state sync
 
     fn sync(&mut self, st: &PlayerState, data: &UiData, now: f64) {
@@ -923,7 +924,6 @@ impl S {
                     self.start_tw.snap(0.0);
                 }
                 self.last_act = now;
-                self.pending_click = None;
                 self.skip = None;
                 self.pending_seek = None;
                 self.glide = None;
@@ -1106,6 +1106,7 @@ impl S {
             || self.seek_drag
             || self.vol_drag
             || self.speed_drag
+            || self.speed_on
             || self.fit_pull.is_some()
             || self.fit_held.is_some()
             || self.drag.is_some()
@@ -1143,12 +1144,6 @@ impl S {
     }
 
     fn timers(&mut self, st: &PlayerState, data: &UiData, now: f64, out: &mut Vec<Command>) {
-        if let Some(at) = self.pending_click {
-            if now >= at {
-                self.pending_click = None;
-                self.toggle_pause(st, now, out);
-            }
-        }
         self.fit_tick(st, now, out);
         self.zoom_tick(st, data, now, out);
         if let Some(t0) = self.upnext_at {
@@ -1405,7 +1400,7 @@ impl S {
             Id::VolIcon => out.push(Command::ToggleMute),
             Id::Time => self.time_remaining = !self.time_remaining,
             Id::AvBtn => self.toggle_popup(PopKind::Av, None, now),
-            Id::SpeedBtn => self.speed_click(st, out),
+            Id::SpeedBtn => self.speed_on = !self.speed_on,
             Id::FitBtn => self.toggle_popup(PopKind::Fit, None, now),
             Id::MoreBtn => self.toggle_popup(PopKind::More, None, now),
             Id::ModeBtn => self.next_mode(st, now, out),
@@ -1791,8 +1786,6 @@ impl S {
             Id::SubFile => s("Subtitle file from this PC", ""),
             Id::AudioFile => s("Sound file from this PC", ""),
             Id::ListBtn => s("Playlist", ""),
-            Id::SpeedBtn if (st.speed - 1.0).abs() > 0.001 => s("Normal speed", "Backspace"),
-            Id::SpeedBtn if self.speed_back != 1.0 => s(&format!("Back to {}", fmt_speed(self.speed_back)), ""),
             Id::SpeedBtn => s("Speed", "[  ]"),
             Id::ModeBtn => s(st.play_mode.label(), "R"),
             Id::FitBtn => s("Picture size", ""),
@@ -1860,8 +1853,13 @@ impl S {
             self.tip_vis.out(0.0, now, 0.1);
         }
         self.tip_block = id;
-        if button != MouseButton::Left || id != Id::None {
-            self.pending_click = None;
+        // A click elsewhere closes the speed slider; on the picture it does nothing more.
+        if self.speed_on && !matches!(id, Id::SpeedBtn | Id::SpeedSlider) {
+            self.speed_on = false;
+            if id == Id::None && button == MouseButton::Left {
+                self.swallow = true;
+                return;
+            }
         }
         if button == MouseButton::Right {
             self.close_popup(now);
@@ -2008,9 +2006,6 @@ impl S {
         }
         if self.speed_drag {
             self.speed_drag = false;
-            if self.pop.is_none() {
-                self.speed_left_at = now;
-            }
             self.release(now);
             self.hover_speed(self.hit_id(x, y), now);
             return;
@@ -2025,8 +2020,7 @@ impl S {
         if let Some((_, py)) = self.press_video.take() {
             self.release(now);
             if st.has_media() && !self.sheet_open && (!st.fullscreen || py >= 36.0) {
-                // Wait 200 ms to tell a click from a double-click.
-                self.pending_click = Some(now + 0.2);
+                self.toggle_pause(st, now, out);
             }
             return;
         }
@@ -2052,9 +2046,11 @@ impl S {
             && !self.sheet_open
             && (st.has_media() || (st.fullscreen && y < 36.0))
         {
-            self.pending_click = None;
             self.press_video = None;
-            out.push(Command::ToggleFullscreen);
+            // The first click did play / pause already. Only the strip at the top of full screen leaves it.
+            if st.fullscreen && y < 36.0 {
+                out.push(Command::ToggleFullscreen);
+            }
             return;
         }
         // Elsewhere a double-click is just a second click.
@@ -2149,7 +2145,6 @@ impl S {
             return;
         }
         let Some(k) = key_from_win32(vk, scan) else { return };
-        self.pending_click = None;
 
         if k == KeyCode::Escape && self.pl_drag.as_ref().map(|d| d.active).unwrap_or(false) {
             self.pl_drag = None;
@@ -2163,6 +2158,10 @@ impl S {
                 self.set_hover(Id::Row(G_LIST, to as u16), now);
                 out.push(Command::PlaylistMove { from: i, to });
             }
+            return;
+        }
+        if k == KeyCode::Escape && self.speed_on && self.pop.is_none() && !self.sheet_open {
+            self.speed_on = false;
             return;
         }
         if k == KeyCode::Escape && self.upd_open {
@@ -2243,7 +2242,7 @@ impl S {
                             self.glide_to(seconds, st, now);
                         }
                         out.push(c);
-                        self.wake_bar(now);
+                        self.keep_bar(now);
                     }
                 }
                 UiAction::OpenSettings => {
@@ -2330,11 +2329,11 @@ impl S {
                     let to = (self.shown_pos(st, now) + seconds).clamp(0.0, st.duration);
                     self.glide_to(to, st, now);
                 }
-                self.wake_bar(now);
+                self.keep_bar(now);
             }
             Command::SeekAbs { seconds, .. } => {
                 self.glide_to(*seconds, st, now);
-                self.wake_bar(now);
+                self.keep_bar(now);
             }
             Command::AdjustVolume { delta } => {
                 let base = if st.muted { 0.0 } else { st.volume };
@@ -2852,6 +2851,10 @@ impl Ui for PlayerUi {
             UiEvent::MouseUp { x, y, button, .. } => s.mouse_up(x, y, button, st, data, now, &mut out),
             UiEvent::DoubleClick { x, y, button } => s.double_click(x, y, button, st, data, now, &mut out),
             UiEvent::Wheel { x, y, delta, mods } => s.wheel(x, y, delta, mods, st, data, now, &mut out),
+            UiEvent::SideButton { forward } => {
+                let c = Command::SeekRel { seconds: if forward { 5.0 } else { -5.0 }, mode: SeekMode::Exact };
+                s.key_command(c, false, st, data, now, &mut out);
+            }
             UiEvent::Pinch { ratio } => s.zoom_pinch(ratio, st, data, now),
             UiEvent::Key { vk, scan, mods, repeat } => s.key(vk, scan, mods, repeat, st, data, now, &mut out),
             UiEvent::DragEnter { x, y, paths } => s.drag_enter(x, y, &paths, st, now),
@@ -2885,7 +2888,6 @@ impl Ui for PlayerUi {
                     }
                     (s.vol_drag, s.speed_drag) = (false, false);
                     s.press_video = None;
-                    s.pending_click = None;
                     s.scroll_drag = None;
                     s.slider_drag = None;
                     (s.fit_pull, s.fit_held) = (None, None);
@@ -3303,7 +3305,7 @@ mod tests {
     }
 
     #[test]
-    fn speed_is_dragged_wheeled_and_clicked_back() {
+    fn a_click_opens_the_speed_slider() {
         let (s, k) = (Settings::default(), Keymap::default_keymap());
         let d = data(&s, &k, 1);
         let mut st = playing();
@@ -3313,7 +3315,24 @@ mod tests {
         ui.s.speed_geom = Some((610.0, 706.0));
         let (l, m) = (MouseButton::Left, Modifiers::NONE);
         ui.event(UiEvent::MouseMove { x: btn.cx(), y: btn.cy() }, &st, &d, 1.0);
-        assert!(ui.s.speed_hover, "pointing at the number opens the slider");
+        assert!(!ui.s.speed_on, "pointing at the number opens nothing");
+        let click = |ui: &mut PlayerUi, x: f32, y: f32, now: f64| {
+            let mut out = ui.event(UiEvent::MouseDown { x, y, button: l, mods: m }, &st, &d, now);
+            out.extend(ui.event(UiEvent::MouseUp { x, y, button: l, mods: m }, &st, &d, now + 0.02));
+            out
+        };
+        // Opens and closes with the button, closes with Esc and with a click elsewhere, which does nothing more.
+        let out = click(&mut ui, btn.cx(), btn.cy(), 1.01);
+        assert!(ui.s.speed_on && !out.iter().any(|c| matches!(c, Command::SetSpeed { .. })), "{out:?}");
+        click(&mut ui, btn.cx(), btn.cy(), 1.02);
+        assert!(!ui.s.speed_on);
+        click(&mut ui, btn.cx(), btn.cy(), 1.03);
+        ui.event(UiEvent::Key { vk: 0x1B, scan: 1, mods: m, repeat: false }, &st, &d, 1.04);
+        assert!(!ui.s.speed_on);
+        click(&mut ui, btn.cx(), btn.cy(), 1.05);
+        let out = click(&mut ui, 300.0, 200.0, 1.06);
+        assert!(!ui.s.speed_on && !out.iter().any(|c| matches!(c, Command::TogglePause | Command::SetPaused { .. })), "{out:?}");
+        click(&mut ui, btn.cx(), btn.cy(), 1.07);
         let out = ui.event(UiEvent::MouseDown { x: 706.0, y: 614.0, button: l, mods: m }, &st, &d, 1.1);
         assert!(out.contains(&Command::SetSpeed { speed: 2.0 }), "{out:?}");
         st.speed = 2.0;
@@ -3323,19 +3342,11 @@ mod tests {
         let out = ui.event(UiEvent::MouseMove { x: 100.0, y: 500.0 }, &st, &d, 1.3);
         assert!(out.contains(&Command::SetSpeed { speed: 0.5 }), "{out:?}");
         ui.event(UiEvent::MouseUp { x: 100.0, y: 500.0, button: l, mods: m }, &st, &d, 1.4);
-        assert!(!ui.s.speed_drag && !ui.s.speed_hover);
+        assert!(!ui.s.speed_drag && ui.s.speed_on, "it stays open when the pointer leaves");
         // Wheel over it: the speed, not the volume.
         st.speed = 1.5;
         let out = ui.event(UiEvent::Wheel { x: btn.cx(), y: btn.cy(), delta: 1.0, mods: m }, &st, &d, 2.0);
         assert!(out.contains(&Command::SetSpeed { speed: 1.6 }) && !out.iter().any(|c| matches!(c, Command::SetVolume { .. })), "{out:?}");
-        // A click on the number: 1x, and the next one back.
-        let click = |ui: &mut PlayerUi, st: &PlayerState, now: f64| {
-            ui.event(UiEvent::MouseDown { x: btn.cx(), y: btn.cy(), button: l, mods: m }, st, &d, now);
-            ui.event(UiEvent::MouseUp { x: btn.cx(), y: btn.cy(), button: l, mods: m }, st, &d, now + 0.05)
-        };
-        assert!(click(&mut ui, &st, 3.0).contains(&Command::SetSpeed { speed: 1.0 }));
-        st.speed = 1.0;
-        assert!(click(&mut ui, &st, 4.0).contains(&Command::SetSpeed { speed: 1.5 }));
     }
 
     #[test]
@@ -3397,29 +3408,56 @@ mod tests {
     }
 
     #[test]
-    fn click_on_video_waits_for_double_click() {
+    fn click_and_double_click_toggle_once() {
         let (s, k) = (Settings::default(), Keymap::default_keymap());
         let d = data(&s, &k, 1);
         let st = playing();
         let mut ui = PlayerUi::with_font(None);
         let l = MouseButton::Left;
         let m = Modifiers::NONE;
+        let toggles = |out: &[Command]| out.iter().filter(|c| matches!(c, Command::TogglePause | Command::SetPaused { .. })).count();
         ui.event(UiEvent::MouseDown { x: 400.0, y: 200.0, button: l, mods: m }, &st, &d, 1.0);
         let out = ui.event(UiEvent::MouseUp { x: 400.0, y: 200.0, button: l, mods: m }, &st, &d, 1.05);
-        assert!(!out.contains(&Command::TogglePause));
-        let out = ui.event(UiEvent::DoubleClick { x: 400.0, y: 200.0, button: l }, &st, &d, 1.15);
-        assert!(out.contains(&Command::ToggleFullscreen));
-        let out = ui.event(UiEvent::Tick, &st, &d, 1.5);
-        assert!(!out.contains(&Command::TogglePause), "the double-click cancelled the single click");
-        // A single click toggles after 200 ms.
-        ui.event(UiEvent::MouseDown { x: 400.0, y: 200.0, button: l, mods: m }, &st, &d, 3.0);
-        ui.event(UiEvent::MouseUp { x: 400.0, y: 200.0, button: l, mods: m }, &st, &d, 3.05);
-        let out = ui.event(UiEvent::Tick, &st, &d, 3.3);
-        assert!(out.contains(&Command::TogglePause));
+        assert_eq!(toggles(&out), 1, "at once: {out:?}");
+        let mut out = ui.event(UiEvent::DoubleClick { x: 400.0, y: 200.0, button: l }, &st, &d, 1.15);
+        out.extend(ui.event(UiEvent::MouseUp { x: 400.0, y: 200.0, button: l, mods: m }, &st, &d, 1.2));
+        out.extend(ui.event(UiEvent::Tick, &st, &d, 1.6));
+        assert_eq!(toggles(&out), 0, "the second click does nothing: {out:?}");
+        assert!(!out.contains(&Command::ToggleFullscreen));
+        // The strip at the top of full screen still leaves it.
+        let mut full = st.clone();
+        full.fullscreen = true;
+        let out = ui.event(UiEvent::DoubleClick { x: 300.0, y: 10.0, button: l }, &full, &d, 3.0);
+        assert!(out.contains(&Command::ToggleFullscreen), "{out:?}");
         // Dragging the video moves the window.
         ui.event(UiEvent::MouseDown { x: 400.0, y: 200.0, button: l, mods: m }, &st, &d, 5.0);
         let out = ui.event(UiEvent::MouseMove { x: 410.0, y: 204.0 }, &st, &d, 5.05);
         assert!(out.contains(&Command::WindowStartDrag));
+    }
+
+    #[test]
+    fn seeking_by_key_or_side_button_leaves_the_bars() {
+        let (s, k) = (Settings::default(), Keymap::default_keymap());
+        let d = data(&s, &k, 1);
+        let st = playing();
+        let mut ui = PlayerUi::with_font(None);
+        ui.event(UiEvent::MouseMove { x: 400.0, y: 200.0 }, &st, &d, 1.0);
+        ui.event(UiEvent::Tick, &st, &d, 5.0);
+        assert!(!ui.s.chrome_on);
+        let right = UiEvent::Key { vk: 0x27, scan: 0x14D, mods: Modifiers::NONE, repeat: false };
+        let five = UiEvent::Key { vk: 0x35, scan: 6, mods: Modifiers::NONE, repeat: false };
+        for (i, ev) in [right.clone(), five, UiEvent::SideButton { forward: false }].into_iter().enumerate() {
+            let t = 6.0 + i as f64;
+            let out = ui.event(ev, &st, &d, t);
+            assert!(out.iter().any(|c| matches!(c, Command::SeekRel { .. } | Command::SeekAbs { .. })), "{i}: {out:?}");
+            ui.event(UiEvent::Tick, &st, &d, t + 0.1);
+            assert!(!ui.s.chrome_on, "{i}");
+        }
+        // Bars that are there stay as long as before.
+        ui.event(UiEvent::MouseMove { x: 410.0, y: 210.0 }, &st, &d, 10.0);
+        ui.event(right, &st, &d, 12.0);
+        ui.event(UiEvent::Tick, &st, &d, 14.0);
+        assert!(ui.s.chrome_on);
     }
 
     #[test]
