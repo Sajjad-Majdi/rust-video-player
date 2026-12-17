@@ -216,6 +216,9 @@ pub enum UiEvent {
     Tick,
     FocusChanged { focused: bool },
     SystemThemeChanged,
+    /// Volume changed via mouse wheel over the taskbar button or its thumbnail preview.
+    /// `dir` is `+1` (up), `-1` (down), or `0`. Never wakes the chrome bars.
+    TaskbarVolume { volume: f64, muted: bool, dir: i8 },
 }
 
 /// Result of a paint.
@@ -248,6 +251,10 @@ pub trait Ui {
     fn paint(&mut self, cx: &mut PaintCx, st: &PlayerState, now: f64) -> PaintResult;
     fn event(&mut self, ev: UiEvent, st: &PlayerState, data: &UiData, now: f64) -> Vec<rust_video_player::Command>;
     fn hit_test(&self, x: f32, y: f32, st: &PlayerState) -> HitZone;
+    /// Whether the taskbar-wheel volume card is currently visible or fading out.
+    fn taskbar_vol_active(&self, _now: f64) -> bool {
+        false
+    }
 }
 
 /// Draws nothing (tests, or before the real UI exists).

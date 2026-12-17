@@ -72,6 +72,16 @@ impl EngineError {
     }
 }
 
+/// Tightly packed 32-bit BGRX/BGRA frame captured from mpv via `screenshot-raw video`.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct RawVideoFrame {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub data: Vec<u8>,
+}
+
 /// High-level events drained on the UI thread from libmpv.
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
@@ -927,6 +937,52 @@ impl MpvEngine {
         }
     }
 
+    /// Capture the current raw video frame (no subtitles or OSD) via `screenshot-raw video`.
+    /// Returns `None` when idle, in music mode, unsupported format, or if mpv fails.
+    #[allow(dead_code)]
+    pub fn screenshot_raw(&self) -> Option<RawVideoFrame> {
+        if self.handle.is_null() || self.music_mode || self.load_barrier != LoadBarrier::Ready {
+            return None;
+        }
+        let mut arg_nodes = [
+            mpv_node {
+                u: mpv_node_u {
+                    string: b"screenshot-raw\0".as_ptr() as *mut c_char,
+                },
+                format: MPV_FORMAT_STRING,
+            },
+            mpv_node {
+                u: mpv_node_u {
+                    string: b"video\0".as_ptr() as *mut c_char,
+                },
+                format: MPV_FORMAT_STRING,
+            },
+        ];
+        let mut list = mpv_node_list {
+            num: arg_nodes.len() as c_int,
+            values: arg_nodes.as_mut_ptr(),
+            keys: ptr::null_mut(),
+        };
+        let mut args = mpv_node {
+            u: mpv_node_u { list: &mut list },
+            format: MPV_FORMAT_NODE_ARRAY,
+        };
+        let mut result = mpv_node {
+            u: mpv_node_u { int64: 0 },
+            format: MPV_FORMAT_NONE,
+        };
+        let rc = unsafe { (self.api.mpv_command_node)(self.handle, &mut args, &mut result) };
+        let frame = if rc >= 0 {
+            unsafe { parse_screenshot_raw_node(&result) }
+        } else {
+            None
+        };
+        if result.format != MPV_FORMAT_NONE {
+            unsafe { (self.api.mpv_free_node_contents)(&mut result) };
+        }
+        frame
+    }
+
     /// Save the current rendered video frame (including active subtitles) to a PNG file.
     pub fn screenshot(&mut self, out_path: &Path, whole_window: bool) -> Result<(), String> {
         if let Some(parent) = out_path.parent() {
@@ -1601,6 +1657,59 @@ fn read_prop_string(prop: &mpv_event_property) -> Option<String> {
         }
     }
     None
+}
+
+unsafe fn parse_screenshot_raw_node(root: &mpv_node) -> Option<RawVideoFrame> {
+    if root.format != MPV_FORMAT_NODE_MAP || root.u.list.is_null() {
+        return None;
+    }
+    let map = &*root.u.list;
+    let w = node_map_get(map, "w").and_then(|n| node_as_i64(n))?;
+    let h = node_map_get(map, "h").and_then(|n| node_as_i64(n))?;
+    let stride = node_map_get(map, "stride").and_then(|n| node_as_i64(n))?;
+    let fmt = node_map_get(map, "format").and_then(|n| node_as_str(n))?;
+    if !matches!(fmt.as_str(), "bgr0" | "bgra") {
+        return None;
+    }
+    let data_node = node_map_get(map, "data")?;
+    if data_node.format != MPV_FORMAT_BYTE_ARRAY || data_node.u.ba.is_null() {
+        return None;
+    }
+    let ba = &*data_node.u.ba;
+    let w = u32::try_from(w).ok()?;
+    let h = u32::try_from(h).ok()?;
+    let stride = usize::try_from(stride).ok()?;
+    if w == 0 || h == 0 || w > 16_384 || h > 16_384 {
+        return None;
+    }
+    let row_bytes = (w as usize).checked_mul(4)?;
+    if stride < row_bytes {
+        return None;
+    }
+    let needed = (h as usize - 1).checked_mul(stride)?.checked_add(row_bytes)?;
+    if ba.data.is_null() || ba.size < needed {
+        return None;
+    }
+    let out_len = row_bytes.checked_mul(h as usize)?;
+    let mut data = vec![0u8; out_len];
+    let src = ba.data.cast::<u8>();
+    if stride == row_bytes {
+        ptr::copy_nonoverlapping(src, data.as_mut_ptr(), out_len);
+    } else {
+        for y in 0..(h as usize) {
+            ptr::copy_nonoverlapping(
+                src.add(y * stride),
+                data.as_mut_ptr().add(y * row_bytes),
+                row_bytes,
+            );
+        }
+    }
+    Some(RawVideoFrame {
+        width: w,
+        height: h,
+        stride: row_bytes as u32,
+        data,
+    })
 }
 
 unsafe fn node_map_get<'a>(list: &'a mpv_node_list, key: &str) -> Option<&'a mpv_node> {

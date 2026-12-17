@@ -121,6 +121,7 @@ impl S {
         self.draw_drag(p, st, c);
         self.draw_sheet(p, st, data, c);
         self.draw_drawer(p, st, data, c);
+        self.draw_taskbar_vol(p, st, c);
         self.draw_tooltip(p, c);
         self.draw_focus(p, c);
     }
@@ -1139,44 +1140,17 @@ impl S {
         }
     }
 
-    /// Time label: only the digits that change roll up 6 px and fade (150 ms).
-    fn draw_time(&mut self, p: &mut P, c: &Clock, x: f32, cy: f32) {
-        let pal = p.pal;
-        let col = pal.t2;
+    /// Time label: the digits simply change, as in other players (Sajjad, 2026-12-17: no rolling, it looked like
+    /// jumping). Digits keep one fixed width so the label never shifts.
+    fn draw_time(&mut self, p: &mut P, _c: &Clock, x: f32, cy: f32) {
+        let col = p.pal.t2;
         let dw = p.tx.digit_width(13.5, W_SEMI);
-        let cur: Vec<char> = self.time.cur.chars().collect();
-        let prev: Vec<char> = self.time.prev.chars().collect();
-        let t = ((c.now - self.time.at) / 0.15).clamp(0.0, 1.0) as f32;
-        let rolling = t < 1.0 && !prev.is_empty();
-        if rolling {
-            c.keep();
-        }
-        let same_len = cur.len() == prev.len();
         let mut b = [0u8; 4];
         let mut xx = x;
-        for (i, ch) in cur.iter().enumerate() {
+        for ch in self.time.cur.clone().chars() {
             let s = ch.encode_utf8(&mut b).to_string();
             let adv = if ch.is_ascii_digit() { dw } else { p.measure(&s, 13.5, W_SEMI) };
-            let changed = rolling && (!same_len || prev.get(i) != Some(ch));
-            let cxx = xx + adv * 0.5;
-            if changed {
-                let e = ease(Ease::Out, t);
-                if same_len {
-                    let ps = prev[i].encode_utf8(&mut [0u8; 4]).to_string();
-                    p.push_alpha(1.0 - e);
-                    p.push_move(0.0, -6.0 * e);
-                    p.text_c(&ps, cxx, cy, 13.5, W_SEMI, col, 40.0);
-                    p.pop();
-                    p.pop_alpha();
-                }
-                p.push_alpha(e);
-                p.push_move(0.0, 6.0 * (1.0 - e));
-                p.text_c(&s, cxx, cy, 13.5, W_SEMI, col, 40.0);
-                p.pop();
-                p.pop_alpha();
-            } else {
-                p.text_c(&s, cxx, cy, 13.5, W_SEMI, col, 40.0);
-            }
+            p.text_c(&s, xx + adv * 0.5, cy, 13.5, W_SEMI, col, 40.0);
             xx += adv;
         }
     }
@@ -1542,6 +1516,116 @@ impl S {
             }
         }
         let _ = st;
+    }
+
+    /// Large, high-contrast centered volume overlay for DWM taskbar live thumbnails (video and music).
+    fn draw_taskbar_vol(&mut self, p: &mut P, st: &PlayerState, c: &Clock) {
+        let Some(tv) = &self.tb_vol else { return };
+        if !st.has_media() {
+            self.tb_vol = None;
+            return;
+        }
+        let now = c.now;
+        let fin = super::TB_VOL_FIN;
+        let hold = super::TB_VOL_HOLD;
+        let fout = super::TB_VOL_FOUT;
+        // Fade in once from `since`, fade out after `at` (the last notch).
+        let a = timed(c, tv.at - fin as f64, fin, hold, fout) * ease(Ease::Out, c.since(tv.since, fin) / fin);
+        if a <= 0.0 && now - tv.at > 0.3 {
+            self.tb_vol = None;
+            return;
+        }
+        let (volume, muted, dir, nudge_at) = (tv.volume, tv.muted, tv.dir, tv.nudge_at);
+        let pal = p.pal;
+        let (w, h) = (p.w, p.h);
+        let s = w.min(h).clamp(180.0, 900.0);
+        let scale = (s / 480.0).clamp(0.55, 1.65);
+        let cw = (300.0 * scale).min((w - 24.0).max(140.0));
+        let ch = (196.0 * scale).min((h - 24.0).max(100.0));
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let x = cx - cw * 0.5;
+        let y = cy - ch * 0.5;
+
+        let nt = (now - nudge_at).max(0.0) as f32;
+        if nt < 0.45 && dir != 0 {
+            c.keep();
+        }
+        let kick = if dir != 0 { 1.0 - ease(Ease::Out, (nt / 0.28).clamp(0.0, 1.0)) } else { 0.0 };
+        let nudge_y = -(dir as f32) * 10.0 * scale * kick * p.mot;
+
+        p.push_alpha(a);
+        p.push_move(0.0, nudge_y + 10.0 * (1.0 - a) * p.mot);
+        p.push_scale(1.0 - (0.08 * (1.0 - a) * p.mot), cx, cy);
+
+        let rad = 28.0 * scale;
+        p.shadow_rr(x, y, cw, ch, rad, 0.9);
+        p.fill_rr(x, y, cw, ch, rad, C::hex(0x0f1420).with_a(0.88));
+        p.stroke_rr(x + 0.75, y + 0.75, cw - 1.5, ch - 1.5, rad - 0.75, WHITE.with_a(0.20), 1.5);
+
+        let v = self.tb_vol_tw.get(c).clamp(0.0, 200.0);
+        let boost = !muted && v > 100.5;
+        let fg = if muted { C::hex(0xb8c0d0) } else { C::hex(0xf6f8fc) };
+        let accent = if muted { C::hex(0x8892a6) } else if boost { pal.boost } else { pal.accent };
+
+        // Top row: speaker icon, bold percentage, animated up/down chevrons.
+        let top_y = y + ch * 0.42;
+        let label = if muted { "Muted".to_string() } else { format!("{}%", volume.round() as i64) };
+        let font_sz = (if muted { 40.0 } else { 54.0 }) * scale;
+        let wide: String = label.chars().map(|ch| if ch.is_ascii_digit() { '0' } else { ch }).collect();
+        let tw_ = p.measure(&wide, font_sz, W_BOLD).min(cw * 0.56);
+        let icon_s = 38.0 * scale;
+        let icon_gap = 12.0 * scale;
+        let chev_gap = 12.0 * scale;
+        let chev_w = if dir != 0 { 22.0 * scale } else { 0.0 };
+        let row_w = icon_s + icon_gap + tw_ + chev_gap + chev_w;
+        let rx0 = cx - row_w * 0.5;
+
+        p.icon(super::vol_glyph(volume, muted), rx0 + icon_s * 0.5, top_y, icon_s, fg);
+        p.text_c(&label, rx0 + icon_s + icon_gap + tw_ * 0.5, top_y, font_sz, W_BOLD, fg, tw_ + 16.0);
+
+        if dir != 0 {
+            let acx = rx0 + icon_s + icon_gap + tw_ + chev_gap + chev_w * 0.5;
+            let d = dir as f32; // +1 up, -1 down
+            for k in 0..2 {
+                let order = if dir > 0 { 1 - k } else { k };
+                let phase = ((nt - order as f32 * 0.08) / 0.16).clamp(0.0, 1.0);
+                let tail = ((nt - order as f32 * 0.08 - 0.16) / 0.24).clamp(0.0, 1.0);
+                let lit = 0.28 + 0.72 * phase * (1.0 - 0.65 * tail);
+                let travel = -d * 5.0 * scale * ease(Ease::Out, (nt / 0.35).clamp(0.0, 1.0)) * p.mot;
+                let ay = top_y + (k as f32 - 0.5) * 14.0 * scale + travel;
+                let dx = 8.0 * scale;
+                let dy = 5.0 * scale * d;
+                p.polyline(
+                    &[(acx - dx, ay + dy), (acx, ay - dy), (acx + dx, ay + dy)],
+                    accent.with_a(lit),
+                    3.0 * scale,
+                );
+            }
+        }
+
+        // Bottom row: thick rounded volume bar (0..100% accent, 100..200% boost) with a 100% mark.
+        let pad_x = 28.0 * scale;
+        let bw = (cw - pad_x * 2.0).max(60.0);
+        let bh = 16.0 * scale;
+        let bx = cx - bw * 0.5;
+        let by = y + ch * 0.76 - bh * 0.5;
+        let br = bh * 0.5;
+        let hund = bw * 0.5;
+        p.fill_rr(bx, by, bw, bh, br, WHITE.with_a(0.18));
+        let fw = bw * v / 200.0;
+        if fw > 0.5 {
+            p.fill_rr(bx, by, fw.min(hund).max(br * 2.0).min(bw), bh, br, pal.accent);
+            if fw > hund {
+                let ov = (fw - hund + br).min(bw - hund + br);
+                p.fill_rr(bx + hund - br, by, ov, bh, br, pal.boost);
+            }
+        }
+        p.fill_rr(bx + hund - 1.0 * scale, by - 3.0 * scale, 2.0 * scale, bh + 6.0 * scale, 1.0 * scale, WHITE.with_a(0.55));
+
+        p.pop();
+        p.pop();
+        p.pop_alpha();
     }
 
     fn draw_drag(&mut self, p: &mut P, st: &PlayerState, c: &Clock) {

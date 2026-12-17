@@ -383,6 +383,24 @@ pub struct Pill {
     pub clear_error: bool,
 }
 
+pub const TB_VOL_FIN: f32 = 0.14;
+pub const TB_VOL_HOLD: f32 = 0.95;
+pub const TB_VOL_FOUT: f32 = 0.25;
+
+/// Large centered volume indicator shown when scrolling over the taskbar icon or its thumbnail preview.
+pub struct TaskbarVol {
+    pub volume: f64,
+    pub muted: bool,
+    /// `+1` up, `-1` down, `0` unchanged.
+    pub dir: i8,
+    /// Start of fade-in; preserved across consecutive notches so rapid scrolling never flickers.
+    pub since: f64,
+    /// Time of the most recent notch; fade-out begins after `TB_VOL_HOLD`.
+    pub at: f64,
+    /// Time of the most recent directional notch, driving the up/down motion.
+    pub nudge_at: f64,
+}
+
 pub struct Skip {
     pub dir: i8,
     pub total: f64,
@@ -564,6 +582,8 @@ pub(crate) struct S {
     pub skip: Option<Skip>,
     pub pill: Option<Pill>,
     pub pill_vol: Tween,
+    pub tb_vol: Option<TaskbarVol>,
+    pub tb_vol_tw: Tween,
     pub resume_at: Option<f64>,
     pub resume_pos: f64,
     pub resume_serial: u64,
@@ -752,6 +772,8 @@ impl S {
             skip: None,
             pill: None,
             pill_vol: Tween::new(0.0),
+            tb_vol: None,
+            tb_vol_tw: Tween::new(0.0),
             resume_at: None,
             resume_pos: 0.0,
             resume_serial: u64::MAX,
@@ -923,7 +945,9 @@ impl S {
                     self.cover_tw.snap(1.0);
                     self.start_tw.snap(0.0);
                 }
-                self.last_act = now;
+                if self.from_start || self.chrome_on {
+                    self.last_act = now;
+                }
                 self.skip = None;
                 self.pending_seek = None;
                 self.glide = None;
@@ -947,6 +971,7 @@ impl S {
             }
         }
         if !st.has_media() {
+            self.tb_vol = None;
             if self.had_media || !self.start_seen {
                 // Back on the start screen (or first start): replay the entry motion.
                 self.start_t0 = now;
@@ -1045,10 +1070,10 @@ impl S {
             }
         }
 
-        // Full screen switched: the bar and tabs ride back in, then idle-hide as usual.
+        // Full screen switched: if bars were already visible, ride them back in and idle-hide as usual.
         if st.fullscreen != self.last_full {
             self.last_full = st.fullscreen;
-            if st.has_media() && self.serial != u64::MAX {
+            if st.has_media() && self.serial != u64::MAX && self.chrome_on {
                 self.chrome_tw.snap(0.0);
                 self.chrome_tw.out(1.0, now, 0.25);
                 self.chrome_on = true;
@@ -1112,9 +1137,14 @@ impl S {
             || self.drag.is_some()
             || self.press_video.is_some()
             || (self.pointer_in && self.hover.is_chrome());
-        // Music has no picture that needs the room, only in full screen.
-        if !st.is_playing() || busy || (st.music && !st.fullscreen) {
+        if busy {
             return true;
+        }
+        if !st.is_playing() {
+            if st.eof_reached || st.error.is_some() {
+                return true;
+            }
+            // Paused with the setting off, or loading between tracks: the bars idle-hide as while playing.
         }
         now < self.last_act + 2.5
     }
@@ -1165,6 +1195,11 @@ impl S {
                 out.push(Command::ClearError);
             }
         }
+        if let Some(tv) = &self.tb_vol {
+            if now >= tv.at + (TB_VOL_HOLD + TB_VOL_FOUT) as f64 {
+                self.tb_vol = None;
+            }
+        }
     }
 
     // ------------------------------------------------------------ feedback
@@ -1213,6 +1248,40 @@ impl S {
         let icon = vol_glyph(vol, muted);
         let text = if muted { "Muted".to_string() } else { format!("{}%", vol.round() as i64) };
         self.show_pill(&text, Some(icon), Some(if muted { 0.0 } else { vol as f32 }), false, now);
+    }
+
+    fn show_taskbar_vol(&mut self, volume: f64, muted: bool, dir: i8, prev: f32, now: f64) {
+        let target = if muted { 0.0 } else { volume as f32 };
+        let total_after = (TB_VOL_HOLD + TB_VOL_FOUT) as f64;
+        let visible = self.tb_vol.as_ref().map(|v| now - v.at < total_after).unwrap_or(false);
+        match &mut self.tb_vol {
+            Some(v) if visible => {
+                // Already fading out: resume fade-in from its current visibility.
+                let gone = ((now - v.at - TB_VOL_HOLD as f64) / TB_VOL_FOUT as f64).clamp(0.0, 1.0);
+                if gone > 0.0 {
+                    v.since = now - TB_VOL_FIN as f64 * (1.0 - gone);
+                }
+                v.at = now;
+                v.volume = volume;
+                v.muted = muted;
+                if dir != 0 {
+                    v.dir = dir;
+                    v.nudge_at = now;
+                }
+            }
+            _ => {
+                self.tb_vol = Some(TaskbarVol {
+                    volume,
+                    muted,
+                    dir,
+                    since: now,
+                    at: now,
+                    nudge_at: now,
+                });
+                self.tb_vol_tw.snap(prev);
+            }
+        }
+        self.tb_vol_tw.out(target, now, 0.16);
     }
 
     fn toggle_pause(&mut self, st: &PlayerState, now: f64, out: &mut Vec<Command>) {
@@ -2578,7 +2647,7 @@ impl S {
             }
         }
         self.focus_a.out(1.0, now, 0.15);
-        self.last_act = now;
+        self.keep_bar(now);
         if id.is_sheet() {
             if let Some((sr, _, _)) = self.sheet_geom {
                 if r.y < sr.y {
@@ -2879,6 +2948,12 @@ impl Ui for PlayerUi {
                 }
             }
             UiEvent::StateChanged | UiEvent::SystemThemeChanged => {}
+            UiEvent::TaskbarVolume { volume, muted, dir } => {
+                if st.has_media() {
+                    let prev = if st.muted { 0.0 } else { st.volume as f32 };
+                    s.show_taskbar_vol(volume, muted, dir, prev, now);
+                }
+            }
             UiEvent::Tick => {}
             UiEvent::FocusChanged { focused } => {
                 if !focused {
@@ -2919,6 +2994,13 @@ impl Ui for PlayerUi {
         } else {
             HitZone::Client
         }
+    }
+
+    fn taskbar_vol_active(&self, now: f64) -> bool {
+        self.s
+            .tb_vol
+            .as_ref()
+            .is_some_and(|v| now < v.at + (TB_VOL_HOLD + TB_VOL_FOUT) as f64)
     }
 }
 
@@ -3046,6 +3128,7 @@ mod tests {
         assert_eq!(ui.s.title.cur, "Artist - Song");
         // The smallest window still has it, a bar that is shorter has it in More.
         ui.s.close_drawer(9.0);
+        ui.event(UiEvent::MouseMove { x: 200.0, y: 120.0 }, &st, &d(2)(), 9.05);
         c.settle(&mut ui, &st, d(2), 9.1, 480.0, 270.0);
         assert!(here(&ui, &[Id::Prev, Id::Play, Id::Next, Id::ModeBtn, Id::VolIcon, Id::ListBtn]).iter().all(|v| *v));
         ui.s.toggle_drawer(12.0);
@@ -3079,7 +3162,7 @@ mod tests {
     }
 
     #[test]
-    fn music_has_no_up_next_no_replay_no_resume_and_keeps_its_bar() {
+    fn music_has_no_up_next_no_replay_no_resume_and_hides_its_bars() {
         let (s, k) = (Settings::default(), Keymap::default_keymap());
         let mut d = data(&s, &k, 1);
         d.resumed_at = Some(40.0);
@@ -3087,7 +3170,7 @@ mod tests {
         let mut ui = PlayerUi::with_font(None);
         ui.event(UiEvent::MouseMove { x: 300.0, y: 200.0 }, &st, &d, 0.0);
         ui.event(UiEvent::Tick, &st, &d, 20.0);
-        assert!(ui.s.chrome_on && !ui.s.hide_cursor, "there is no picture to free");
+        assert!(!ui.s.chrome_on && ui.s.hide_cursor, "music hides its bars like a film");
         assert!(ui.s.resume_at.is_none());
         st.eof_reached = true;
         for t in [21.0, 24.0, 30.0] {
@@ -3095,7 +3178,7 @@ mod tests {
             assert!(!out.contains(&Command::Next), "the host starts the next song");
         }
         assert!(ui.s.upnext_at.is_none() && ui.s.replay_tw.target() == 0.0);
-        // In full screen it hides like with a film.
+        // In full screen it hides even when music auto-hide is off.
         (st.eof_reached, st.fullscreen) = (false, true);
         ui.event(UiEvent::StateChanged, &st, &d, 31.0);
         ui.event(UiEvent::Tick, &st, &d, 40.0);
@@ -3400,11 +3483,11 @@ mod tests {
         assert!(ui.s.hide_cursor);
         let out = ui.event(UiEvent::Tick, &st, &d, 3.2);
         assert!(out.contains(&Command::SetSubMargin { margin_px: 0 }), "{:?}", out);
-        // Paused: never hides.
+        // A pause never brings the bars back.
         let mut paused = st.clone();
         paused.paused = true;
         ui.event(UiEvent::StateChanged, &paused, &d, 3.3);
-        assert!(ui.s.chrome_on);
+        assert!(!ui.s.chrome_on, "pause keeps bars hidden");
     }
 
     #[test]
@@ -3458,6 +3541,121 @@ mod tests {
         ui.event(right, &st, &d, 12.0);
         ui.event(UiEvent::Tick, &st, &d, 14.0);
         assert!(ui.s.chrome_on);
+    }
+
+    #[test]
+    fn keyboard_actions_never_wake_hidden_bars_but_mouse_does() {
+        let (s, k) = (Settings::default(), Keymap::default_keymap());
+        let d = data(&s, &k, 1);
+        let mut st = playing();
+        let mut ui = PlayerUi::with_font(None);
+        ui.event(UiEvent::MouseMove { x: 400.0, y: 200.0 }, &st, &d, 1.0);
+        ui.event(UiEvent::Tick, &st, &d, 5.0);
+        assert!(!ui.s.chrome_on);
+
+        // Space (pause) must not wake bars, even after StateChanged reflects paused = true.
+        let out = key(&mut ui, 0x20, 0x39, &st, &d, 6.0);
+        assert!(out.contains(&Command::TogglePause));
+        st.paused = true;
+        ui.event(UiEvent::StateChanged, &st, &d, 6.05);
+        assert!(!ui.s.chrome_on, "keyboard pause must not wake hidden bars");
+
+        // Seek while paused, resume, volume up, fullscreen toggle, track switch, and Tab keep bars hidden.
+        key(&mut ui, 0x27, 0xE04D, &st, &d, 6.5);
+        assert!(!ui.s.chrome_on, "keyboard seek while paused must not wake bars");
+        st.paused = false;
+        ui.event(UiEvent::StateChanged, &st, &d, 7.0);
+        key(&mut ui, 0x26, 0xE048, &st, &d, 7.5); // volume up
+        assert!(!ui.s.chrome_on, "volume key must not wake bars");
+        st.fullscreen = true;
+        ui.event(UiEvent::StateChanged, &st, &d, 8.0);
+        assert!(!ui.s.chrome_on, "fullscreen toggle while hidden must not wake bars");
+        st.loading = true;
+        let d_next = data(&s, &k, 2);
+        ui.event(UiEvent::StateChanged, &st, &d_next, 8.5);
+        assert!(!ui.s.chrome_on, "next/prev loading while hidden must not wake bars");
+        st.loading = false;
+        ui.event(UiEvent::StateChanged, &st, &d_next, 9.0);
+        assert!(!ui.s.chrome_on, "next/prev file open while hidden must not wake bars");
+        key(&mut ui, 0x09, 0x0F, &st, &d_next, 9.5); // Tab
+        assert!(!ui.s.chrome_on, "Tab must not wake bars");
+
+        // Real mouse move wakes the bars, both while playing and while paused.
+        ui.event(UiEvent::MouseMove { x: 420.0, y: 210.0 }, &st, &d_next, 10.0);
+        assert!(ui.s.chrome_on, "mouse move must wake bars while playing");
+
+        // Shown bars idle-hide while paused, as while playing.
+        st.paused = true;
+        ui.event(UiEvent::StateChanged, &st, &d_next, 11.0);
+        ui.event(UiEvent::Tick, &st, &d_next, 11.5);
+        assert!(ui.s.chrome_on, "bars stay right after the pause");
+        ui.event(UiEvent::Tick, &st, &d_next, 20.0);
+        assert!(!ui.s.chrome_on, "idle bars hide while paused when the setting is off");
+
+        // Resume, let them hide, pause hidden, then mouse move wakes them while paused.
+        st.paused = false;
+        ui.event(UiEvent::StateChanged, &st, &d_next, 21.0);
+        assert!(!ui.s.chrome_on);
+        st.paused = true;
+        ui.event(UiEvent::StateChanged, &st, &d_next, 22.0);
+        assert!(!ui.s.chrome_on);
+        ui.event(UiEvent::MouseMove { x: 450.0, y: 230.0 }, &st, &d_next, 23.0);
+        assert!(ui.s.chrome_on, "mouse move must wake bars while paused");
+    }
+
+    #[test]
+    fn music_auto_hide_on_and_off() {
+        let (k, st) = (Keymap::default_keymap(), song());
+        // Music hides the bars after 2.5 s in a normal window too.
+        let s_on = Settings::default();
+        let d_on = data(&s_on, &k, 1);
+        let mut ui = PlayerUi::with_font(None);
+        ui.event(UiEvent::MouseMove { x: 200.0, y: 200.0 }, &st, &d_on, 0.0);
+        assert!(ui.s.chrome_on);
+        ui.event(UiEvent::Tick, &st, &d_on, 2.6);
+        assert!(!ui.s.chrome_on, "music window hides the bars");
+        assert!(ui.s.hide_cursor);
+    }
+
+    #[test]
+    fn taskbar_volume_does_not_wake_bars_and_fades_out() {
+        let (s, k) = (Settings::default(), Keymap::default_keymap());
+        let d = data(&s, &k, 1);
+        let mut st = playing();
+        st.volume = 50.0;
+        let mut ui = PlayerUi::with_font(None);
+        ui.event(UiEvent::MouseMove { x: 300.0, y: 200.0 }, &st, &d, 0.0);
+        ui.event(UiEvent::Tick, &st, &d, 5.0);
+        assert!(!ui.s.chrome_on);
+
+        ui.event(UiEvent::TaskbarVolume { volume: 55.0, muted: false, dir: 1 }, &st, &d, 6.0);
+        assert!(!ui.s.chrome_on, "taskbar wheel must not wake bars");
+        let first_since = ui.s.tb_vol.as_ref().expect("indicator shown").since;
+        assert_eq!(ui.s.tb_vol_tw.target(), 55.0);
+
+        // Rapid second notch updates value/at/dir without restarting fade-in `since`.
+        st.volume = 55.0;
+        ui.event(UiEvent::TaskbarVolume { volume: 60.0, muted: false, dir: 1 }, &st, &d, 6.2);
+        let tv = ui.s.tb_vol.as_ref().unwrap();
+        assert_eq!(tv.since, first_since, "fade-in must not restart on consecutive notches");
+        assert_eq!((tv.volume, tv.dir), (60.0, 1));
+
+        // Still active at +0.8 s, cleared after ~1.2 s from last notch.
+        assert!(ui.taskbar_vol_active(7.0));
+        ui.event(UiEvent::Tick, &st, &d, 7.0);
+        assert!(ui.s.tb_vol.is_some());
+        assert!(!ui.taskbar_vol_active(7.45));
+        ui.event(UiEvent::Tick, &st, &d, 7.45);
+        assert!(ui.s.tb_vol.is_none(), "indicator fades out ~1.2 s after last notch");
+
+        // Works in music mode too without waking bars.
+        let mst = song();
+        let dm = data(&s, &k, 2);
+        ui.event(UiEvent::StateChanged, &mst, &dm, 8.0);
+        assert!(!ui.s.chrome_on);
+        ui.event(UiEvent::TaskbarVolume { volume: 40.0, muted: false, dir: -1 }, &mst, &dm, 9.0);
+        assert!(!ui.s.chrome_on);
+        assert_eq!(ui.s.tb_vol.as_ref().map(|v| (v.volume, v.dir)), Some((40.0, -1)));
     }
 
     #[test]

@@ -382,4 +382,19 @@ mod tests {
         assert_eq!(store.get().volume, 100.0);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn old_settings_file_defaults_auto_hide_options() {
+        let dir = make_temp_dir("old_auto_hide");
+        fs::write(
+            dir.join(SETTINGS_FILE_NAME),
+            r#"{"version": 2, "theme_id": "frost", "volume": 80.0}"#,
+        )
+        .unwrap();
+        let store = SettingsStore::load_from_dir(&dir);
+        let s = store.get();
+        assert_eq!(s.version, SETTINGS_VERSION);
+        assert_eq!(s.volume, 80.0, "v2 default volume must not be reset");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

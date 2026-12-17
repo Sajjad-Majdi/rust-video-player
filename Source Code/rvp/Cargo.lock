@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "rust-video-player"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "miniz_oxide",
  "serde",

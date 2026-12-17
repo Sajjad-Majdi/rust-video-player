@@ -38,12 +38,14 @@ use windows::Win32::Foundation::{
     WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmInvalidateIconicBitmaps, DwmSetIconicLivePreviewBitmap, DwmSetIconicThumbnail,
+    DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_FORCE_ICONIC_REPRESENTATION,
+    DWMWA_HAS_ICONIC_BITMAP, DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, MonitorFromRect,
-    MonitorFromWindow, ScreenToClient, BLACK_BRUSH, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTONULL, PAINTSTRUCT,
+    BeginPaint, DeleteObject, EndPaint, FillRect, GetMonitorInfoW, GetStockObject,
+    MonitorFromRect, MonitorFromWindow, ScreenToClient, BLACK_BRUSH, HBITMAP, HBRUSH, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, PAINTSTRUCT,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, IBindCtx, CLSCTX_INPROC_SERVER,
@@ -100,7 +102,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::engine::ffi::{LoadError, MpvApi};
-use crate::engine::{EngineError, EngineEvent, MpvEngine};
+use crate::engine::{EngineError, EngineEvent, MpvEngine, RawVideoFrame};
 use crate::music::{MusicEvent, MusicService};
 use crate::pipe::{PipeCommand, PipeServer};
 use crate::instance;
@@ -140,6 +142,10 @@ const WM_APP_SMTC_EVENT: u32 = WM_APP + 9;
 const WM_APP_SETTINGS: u32 = WM_APP + 10;
 /// The wheel over our taskbar button, in notches.
 pub const WM_APP_TASKBAR_WHEEL: u32 = WM_APP + 11;
+/// Ask DWM to re-request the iconic thumbnail when the previous request arrived during an App borrow.
+const WM_APP_INVALIDATE_THUMB: u32 = WM_APP + 12;
+const WM_DWMSENDICONICTHUMBNAIL: u32 = 0x0323;
+const WM_DWMSENDICONICLIVEPREVIEWBITMAP: u32 = 0x0326;
 const WM_XBUTTONDOWN: u32 = 0x020B;
 const WM_XBUTTONUP: u32 = 0x020C;
 const WM_XBUTTONDBLCLK: u32 = 0x020D;
@@ -153,6 +159,11 @@ const TIMER_MODAL_FRAME: usize = 2;
 const TIMER_SETTINGS_SAVE: usize = 3;
 /// One-shot: write volumes.json 1 s after the last per-video volume drag.
 const TIMER_VOLUME_SAVE: usize = 4;
+/// Periodic (~30 fps): invalidate DWM iconic thumbnail while the taskbar volume card is shown minimized.
+const TIMER_ICONIC_THUMB: usize = 5;
+const ICONIC_THUMB_MS: u32 = 33;
+/// Minimum interval between `screenshot-raw` captures for the minimized iconic preview.
+const ICONIC_FRAME_TTL_SECS: f64 = 0.5;
 
 const MIN_WIDTH_DIP: f32 = 480.0;
 const MIN_HEIGHT_DIP: f32 = 270.0;
@@ -237,6 +248,10 @@ struct App {
     /// The file went to the window of the other kind.
     handed_off: bool,
     taskbar: Taskbar,
+    iconic_bitmap: bool,
+    iconic_schedule: IconicThumbSchedule,
+    iconic_snapshot: IconicSnapshot,
+    iconic_frame: IconicFrameCache<RawVideoFrame>,
     video_hwnd: HWND,
     hidden: bool,
     clock: MonotonicClock,
@@ -574,10 +589,20 @@ impl App {
     }
 
     fn rebuild_ui_host(&mut self) {
+        let prev = self
+            .ui_host
+            .as_ref()
+            .map(|h| h.size_px())
+            .filter(|&(w, h)| w > 1 && h > 1);
         self.ui_host = None; // the old DirectComposition target must go first
         let mut rc = RECT::default();
         let _ = unsafe { GetClientRect(self.hwnd, &mut rc) };
-        let (w, h) = ((rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32);
+        let (cw, ch) = ((rc.right - rc.left).max(0) as u32, (rc.bottom - rc.top).max(0) as u32);
+        let (w, h) = if cw > 0 && ch > 0 {
+            (cw, ch)
+        } else {
+            prev.unwrap_or((1, 1))
+        };
         self.ui_host = UiHost::new(self.hwnd, w, h, self.dpi()).ok();
         self.dirty = true;
     }
@@ -602,6 +627,163 @@ impl App {
     fn notify_state_changed(&mut self) {
         self.sync_smtc(false);
         self.dispatch_ui_event(UiEvent::StateChanged);
+        self.sync_iconic_thumbnail_on_state_change();
+    }
+
+    fn take_iconic_snapshot(&self) -> IconicSnapshot {
+        IconicSnapshot {
+            open_serial: self.open_serial,
+            has_media: self.state.has_media(),
+            paused: self.state.paused,
+            eof_reached: self.state.eof_reached,
+            music: self.state.music,
+            cover_id: self.music.cover.as_ref().map(|c| c.id),
+            cover_done: self.music.cover_done,
+            title_hash: hash_iconic_title(
+                &self.state.title,
+                &self.music.track.title,
+                &self.music.track.artist,
+            ),
+        }
+    }
+
+    fn sync_iconic_thumbnail_mode(&mut self) {
+        let iconic = !self.hidden && unsafe { IsIconic(self.hwnd).as_bool() };
+        if iconic == self.iconic_bitmap {
+            return;
+        }
+        self.iconic_bitmap = iconic;
+        if iconic {
+            self.iconic_snapshot = self.take_iconic_snapshot();
+            self.iconic_frame.clear();
+            set_dwm_iconic_bitmap(self.hwnd, true);
+            let _ = self.sync_iconic_thumbnail_schedule();
+        } else {
+            let _ = self.sync_iconic_thumbnail_schedule();
+            self.iconic_frame.clear();
+            set_dwm_iconic_bitmap(self.hwnd, false);
+            if let Some(ref mut host) = self.ui_host {
+                host.clear_thumb_cache();
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn sync_iconic_thumbnail_schedule(&mut self) -> IconicThumbStep {
+        let was_running = self.iconic_schedule.is_running();
+        let active = self.iconic_bitmap && self.ui.taskbar_vol_active(self.clock.now_secs());
+        let step = self.iconic_schedule.update(self.iconic_bitmap, active);
+        if step.timer_on && !was_running {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_ICONIC_THUMB, ICONIC_THUMB_MS, None);
+            }
+        } else if !step.timer_on && was_running {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ICONIC_THUMB);
+            }
+        }
+        if step.invalidate {
+            invalidate_iconic_bitmaps(self.hwnd);
+        }
+        step
+    }
+
+    fn sync_iconic_thumbnail_on_state_change(&mut self) {
+        if !self.iconic_bitmap {
+            return;
+        }
+        let step = self.sync_iconic_thumbnail_schedule();
+        let snap = self.take_iconic_snapshot();
+        if snap != self.iconic_snapshot {
+            if snap.open_serial != self.iconic_snapshot.open_serial || !snap.has_media || snap.music {
+                self.iconic_frame.clear();
+            }
+            self.iconic_snapshot = snap;
+            if !step.invalidate {
+                invalidate_iconic_bitmaps(self.hwnd);
+            }
+        }
+    }
+
+    fn iconic_source_size_px(&self) -> (u32, u32) {
+        if let Some(ref host) = self.ui_host {
+            let (w, h) = host.size_px();
+            if w > 1 && h > 1 {
+                return (w, h);
+            }
+        }
+        let r = self.last_normal_rect;
+        let rw = (r.right - r.left).max(0) as u32;
+        let rh = (r.bottom - r.top).max(0) as u32;
+        if rw > 0 && rh > 0 {
+            return (rw, rh);
+        }
+        let (dw, dh) = if self.music_window {
+            MUSIC_SIZE_DIP
+        } else {
+            (DEFAULT_WIDTH_DIP, DEFAULT_HEIGHT_DIP)
+        };
+        (dw.round() as u32, dh.round() as u32)
+    }
+
+    fn render_iconic_dib(&mut self, out_w: u32, out_h: u32) -> Option<HBITMAP> {
+        if !self.iconic_bitmap {
+            return None;
+        }
+        let now = self.clock.now_secs();
+        let bg_rgb = crate::ui::stage_rgb(&self.settings_store.get().theme_id, self.system_dark);
+        let want_video = self.state.has_media() && !self.state.music && !self.music_window;
+        if want_video {
+            if !self.iconic_frame.is_fresh(self.open_serial, now) {
+                let captured = self.engine.as_ref().and_then(MpvEngine::screenshot_raw);
+                self.iconic_frame.store(self.open_serial, now, captured);
+            }
+        } else {
+            self.iconic_frame.clear();
+        }
+        let mut host = self.ui_host.take()?;
+        let mut ui = std::mem::replace(&mut self.ui, Box::new(crate::ui_api::NullUi));
+        let data = self.build_ui_data();
+        let video_frame = self.iconic_frame.current();
+        let res = host.render_to_dib(
+            out_w,
+            out_h,
+            bg_rgb,
+            video_frame,
+            ui.as_mut(),
+            &self.state,
+            data,
+            now,
+        );
+        self.ui = ui;
+        self.ui_host = Some(host);
+        res.ok()
+    }
+
+    fn send_iconic_thumbnail(&mut self, lparam: isize) {
+        let (src_w, src_h) = self.iconic_source_size_px();
+        let Some((tw, th)) = fit_iconic_thumbnail(src_w, src_h, lparam) else {
+            return;
+        };
+        if let Some(hbmp) = self.render_iconic_dib(tw, th) {
+            unsafe {
+                let _ = DwmSetIconicThumbnail(self.hwnd, hbmp, 0);
+                let _ = DeleteObject(hbmp.into());
+            }
+        }
+    }
+
+    fn send_iconic_live_preview(&mut self) {
+        let (w, h) = self.iconic_source_size_px();
+        if w == 0 || h == 0 {
+            return;
+        }
+        if let Some(hbmp) = self.render_iconic_dib(w, h) {
+            unsafe {
+                let _ = DwmSetIconicLivePreviewBitmap(self.hwnd, hbmp, None, 0);
+                let _ = DeleteObject(hbmp.into());
+            }
+        }
     }
 
     fn sync_smtc(&mut self, force_timeline: bool) {
@@ -4213,6 +4395,10 @@ pub fn run(
         music_window,
         handed_off: false,
         taskbar: Taskbar::default(),
+        iconic_bitmap: false,
+        iconic_schedule: IconicThumbSchedule::default(),
+        iconic_snapshot: IconicSnapshot::default(),
+        iconic_frame: IconicFrameCache::default(),
         video_hwnd,
         hidden,
         clock: MonotonicClock::new(),
@@ -4905,6 +5091,7 @@ unsafe extern "system" fn main_wnd_proc(
                 } else {
                     app.on_resize(w, h);
                 }
+                app.sync_iconic_thumbnail_mode();
             } else {
                 let _ = PostMessageW(Some(hwnd), WM_APP_RESYNC, WPARAM(0), LPARAM(0));
             }
@@ -4961,6 +5148,7 @@ unsafe extern "system" fn main_wnd_proc(
                 if GetClientRect(hwnd, &mut rc).is_ok() {
                     app.on_resize((rc.right - rc.left).max(0) as u32, (rc.bottom - rc.top).max(0) as u32);
                 }
+                app.sync_iconic_thumbnail_mode();
                 app.mark_dirty();
             } else {
                 let _ = PostMessageW(Some(hwnd), WM_APP_RESYNC, WPARAM(0), LPARAM(0));
@@ -5231,6 +5419,12 @@ unsafe extern "system" fn main_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            if wparam.0 == TIMER_ICONIC_THUMB {
+                if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                    app.sync_iconic_thumbnail_schedule();
+                }
+                return LRESULT(0);
+            }
             if wparam.0 == TIMER_MODAL_FRAME {
                 if let Ok(mut app) = (*ptr).try_borrow_mut() {
                     if app.pending_resize.is_some() {
@@ -5401,13 +5595,55 @@ unsafe extern "system" fn main_wnd_proc(
         WM_APP_TASKBAR_WHEEL => {
             if let Ok(mut app) = (*ptr).try_borrow_mut() {
                 if app.state.has_media() {
+                    let notches = wparam.0 as isize as f64;
                     let base = if app.state.muted { 0.0 } else { app.state.volume };
-                    let volume = clamp_volume(base + 5.0 * wparam.0 as isize as f64);
+                    let volume = clamp_volume(base + 5.0 * notches);
                     let muted = app.state.muted;
+                    let now_muted = muted && volume <= 0.0;
+                    let dir = if notches > 0.0 {
+                        1
+                    } else if notches < 0.0 {
+                        -1
+                    } else {
+                        0
+                    };
+                    app.dispatch_ui_event(UiEvent::TaskbarVolume {
+                        volume,
+                        muted: now_muted,
+                        dir,
+                    });
                     app.pending_commands.push_back(Command::SetVolume { volume });
                     if muted && volume > 0.0 {
                         app.pending_commands.push_back(Command::SetMuted { muted: false });
                     }
+                    let _ = app.sync_iconic_thumbnail_schedule();
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_DWMSENDICONICTHUMBNAIL => {
+            if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                app.send_iconic_thumbnail(lparam.0);
+            } else {
+                let _ = PostMessageW(Some(hwnd), WM_APP_INVALIDATE_THUMB, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+
+        WM_DWMSENDICONICLIVEPREVIEWBITMAP => {
+            if let Ok(mut app) = (*ptr).try_borrow_mut() {
+                app.send_iconic_live_preview();
+            } else {
+                let _ = PostMessageW(Some(hwnd), WM_APP_INVALIDATE_THUMB, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_INVALIDATE_THUMB => {
+            if let Ok(app) = (*ptr).try_borrow() {
+                if app.iconic_bitmap {
+                    invalidate_iconic_bitmaps(hwnd);
                 }
             }
             LRESULT(0)
@@ -5736,6 +5972,31 @@ fn set_dwm_dark_mode(hwnd: HWND, dark: bool) {
             (&val as *const i32).cast(),
             std::mem::size_of::<i32>() as u32,
         );
+    }
+}
+
+fn set_dwm_iconic_bitmap(hwnd: HWND, enabled: bool) {
+    let val: i32 = if enabled { 1 } else { 0 };
+    let size = std::mem::size_of::<i32>() as u32;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_FORCE_ICONIC_REPRESENTATION,
+            (&val as *const i32).cast(),
+            size,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_HAS_ICONIC_BITMAP,
+            (&val as *const i32).cast(),
+            size,
+        );
+    }
+}
+
+fn invalidate_iconic_bitmaps(hwnd: HWND) {
+    unsafe {
+        let _ = DwmInvalidateIconicBitmaps(hwnd);
     }
 }
 
@@ -6293,4 +6554,273 @@ fn matching_video_for_subtitle(sub_path: &Path) -> Option<PathBuf> {
         return videos.into_iter().next();
     }
     None
+}
+
+struct CachedIconicFrame<T> {
+    id: u64,
+    open_serial: u64,
+    captured_at: f64,
+    frame: Option<T>,
+}
+
+/// Caches the most recent `screenshot-raw` capture for at most `ICONIC_FRAME_TTL_SECS` (500 ms)
+/// per `open_serial`, so 33 ms volume-card ticks reuse the decoded frame.
+struct IconicFrameCache<T> {
+    next_id: u64,
+    entry: Option<CachedIconicFrame<T>>,
+}
+
+impl<T> Default for IconicFrameCache<T> {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            entry: None,
+        }
+    }
+}
+
+impl<T> IconicFrameCache<T> {
+    fn is_fresh(&self, open_serial: u64, now: f64) -> bool {
+        let Some(ref e) = self.entry else {
+            return false;
+        };
+        // One good frame is enough for the whole time the window stays minimized (Sajjad, 2026-12-17: the
+        // film need not play in the preview); the cache is cleared on minimize, restore and file change.
+        // A failed capture is tried again after ICONIC_FRAME_TTL_SECS.
+        e.open_serial == open_serial
+            && now >= e.captured_at
+            && (e.frame.is_some() || (now - e.captured_at) < ICONIC_FRAME_TTL_SECS)
+    }
+
+    fn store(&mut self, open_serial: u64, now: f64, frame: Option<T>) {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.entry = Some(CachedIconicFrame {
+            id,
+            open_serial,
+            captured_at: now,
+            frame,
+        });
+    }
+
+    fn current(&self) -> Option<(u64, &T)> {
+        let e = self.entry.as_ref()?;
+        e.frame.as_ref().map(|f| (e.id, f))
+    }
+
+    fn clear(&mut self) {
+        self.entry = None;
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct IconicSnapshot {
+    open_serial: u64,
+    has_media: bool,
+    paused: bool,
+    eof_reached: bool,
+    music: bool,
+    cover_id: Option<u64>,
+    cover_done: bool,
+    title_hash: u64,
+}
+
+fn hash_iconic_title(state_title: &str, track_title: &str, track_artist: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    state_title.hash(&mut h);
+    track_title.hash(&mut h);
+    track_artist.hash(&mut h);
+    h.finish()
+}
+
+/// Output of one step of `IconicThumbSchedule`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct IconicThumbStep {
+    /// Call `DwmInvalidateIconicBitmaps` immediately.
+    invalidate: bool,
+    /// Keep the periodic invalidation timer armed (`true`) or stopped (`false`).
+    timer_on: bool,
+}
+
+/// Pure schedule for invalidating the DWM iconic thumbnail while minimized.
+/// Runs only while `minimized && active`; emits one final invalidation when `active` clears
+/// while still minimized, then stops with no timer running while idle.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct IconicThumbSchedule {
+    running: bool,
+}
+
+impl IconicThumbSchedule {
+    fn update(&mut self, minimized: bool, active: bool) -> IconicThumbStep {
+        if !minimized {
+            self.running = false;
+            return IconicThumbStep {
+                invalidate: false,
+                timer_on: false,
+            };
+        }
+        if active {
+            self.running = true;
+            IconicThumbStep {
+                invalidate: true,
+                timer_on: true,
+            }
+        } else if self.running {
+            self.running = false;
+            IconicThumbStep {
+                invalidate: true,
+                timer_on: false,
+            }
+        } else {
+            IconicThumbStep {
+                invalidate: false,
+                timer_on: false,
+            }
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.running
+    }
+}
+
+/// Unpack `WM_DWMSENDICONICTHUMBNAIL`'s `lParam` (`HIWORD` = max width, `LOWORD` = max height)
+/// and fit `src_w x src_h` inside that box preserving aspect ratio.
+fn fit_iconic_thumbnail(src_w: u32, src_h: u32, lparam: isize) -> Option<(u32, u32)> {
+    let max_w = ((lparam as usize >> 16) & 0xFFFF) as u32;
+    let max_h = (lparam as usize & 0xFFFF) as u32;
+    fit_size_in_box(src_w, src_h, max_w, max_h)
+}
+
+fn fit_size_in_box(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> Option<(u32, u32)> {
+    if max_w == 0 || max_h == 0 {
+        return None;
+    }
+    if src_w == 0 || src_h == 0 {
+        return Some((max_w, max_h));
+    }
+    let (sw, sh, mw, mh) = (src_w as u64, src_h as u64, max_w as u64, max_h as u64);
+    if sw * mh >= sh * mw {
+        let h = ((mw * sh + sw / 2) / sw).clamp(1, mh) as u32;
+        Some((max_w, h))
+    } else {
+        let w = ((mh * sw + sh / 2) / sh).clamp(1, mw) as u32;
+        Some((w, max_h))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack_thumb_lparam(max_w: u16, max_h: u16) -> isize {
+        (((max_w as usize) << 16) | (max_h as usize)) as isize
+    }
+
+    #[test]
+    fn fit_iconic_thumbnail_unpacks_hiword_width_loword_height() {
+        // 16:9 video window fitted into 200x120 (HIWORD=200, LOWORD=120).
+        let lp = pack_thumb_lparam(200, 120);
+        assert_eq!(fit_iconic_thumbnail(1920, 1080, lp), Some((200, 113)));
+
+        // Swapped max box 120x200 yields 120x68 (proves HIWORD is width, not height).
+        let lp_tall = pack_thumb_lparam(120, 200);
+        assert_eq!(fit_iconic_thumbnail(1920, 1080, lp_tall), Some((120, 68)));
+    }
+
+    #[test]
+    fn fit_iconic_thumbnail_preserves_aspect_and_bounds() {
+        // Portrait music window (480x600) in 250x120 -> height-limited (96x120).
+        assert_eq!(fit_iconic_thumbnail(480, 600, pack_thumb_lparam(250, 120)), Some((96, 120)));
+        // Exact match ratio.
+        assert_eq!(fit_iconic_thumbnail(960, 540, pack_thumb_lparam(320, 180)), Some((320, 180)));
+        // Extreme aspect ratios clamp to at least 1 px and never exceed max box.
+        assert_eq!(fit_iconic_thumbnail(10_000, 1, pack_thumb_lparam(200, 120)), Some((200, 1)));
+        assert_eq!(fit_iconic_thumbnail(1, 10_000, pack_thumb_lparam(200, 120)), Some((1, 120)));
+        // Zero max box returns None; zero source falls back to max box.
+        assert_eq!(fit_iconic_thumbnail(960, 540, pack_thumb_lparam(0, 120)), None);
+        assert_eq!(fit_iconic_thumbnail(960, 540, pack_thumb_lparam(200, 0)), None);
+        assert_eq!(fit_iconic_thumbnail(0, 540, pack_thumb_lparam(200, 120)), Some((200, 120)));
+    }
+
+    #[test]
+    fn iconic_thumb_schedule_starts_flushes_once_and_stops() {
+        let mut sched = IconicThumbSchedule::default();
+        assert!(!sched.is_running());
+
+        // Not minimized: never invalidates or arms timer, even when active.
+        assert_eq!(sched.update(false, false), IconicThumbStep { invalidate: false, timer_on: false });
+        assert_eq!(sched.update(false, true), IconicThumbStep { invalidate: false, timer_on: false });
+        assert!(!sched.is_running());
+
+        // Minimized and idle: stays idle, no timer.
+        assert_eq!(sched.update(true, false), IconicThumbStep { invalidate: false, timer_on: false });
+        assert!(!sched.is_running());
+
+        // Card becomes active while minimized: invalidates and starts timer.
+        assert_eq!(sched.update(true, true), IconicThumbStep { invalidate: true, timer_on: true });
+        assert!(sched.is_running());
+
+        // Subsequent ticks while active keep invalidating and keep timer on.
+        assert_eq!(sched.update(true, true), IconicThumbStep { invalidate: true, timer_on: true });
+
+        // Card disappears: one final invalidation, timer turns off.
+        assert_eq!(sched.update(true, false), IconicThumbStep { invalidate: true, timer_on: false });
+        assert!(!sched.is_running());
+
+        // Later idle calls do nothing.
+        assert_eq!(sched.update(true, false), IconicThumbStep { invalidate: false, timer_on: false });
+    }
+
+    #[test]
+    fn iconic_thumb_schedule_stops_on_restore_without_invalidation() {
+        let mut sched = IconicThumbSchedule::default();
+        assert_eq!(sched.update(true, true), IconicThumbStep { invalidate: true, timer_on: true });
+        assert!(sched.is_running());
+
+        // Restoring while active stops timer immediately without extra invalidation.
+        assert_eq!(sched.update(false, true), IconicThumbStep { invalidate: false, timer_on: false });
+        assert!(!sched.is_running());
+
+        // Re-minimizing while idle does not emit a stale final invalidation.
+        assert_eq!(sched.update(true, false), IconicThumbStep { invalidate: false, timer_on: false });
+    }
+
+    #[test]
+    fn iconic_frame_cache_reuses_within_500ms_and_invalidates() {
+        let mut cache: IconicFrameCache<&str> = IconicFrameCache::default();
+        assert!(!cache.is_fresh(1, 10.0));
+        assert_eq!(cache.current(), None);
+
+        cache.store(1, 10.0, Some("f1"));
+        let first_id = cache.current().unwrap().0;
+        assert!(cache.is_fresh(1, 10.0));
+        // 33 ms animation ticks reuse the cached frame until 500 ms has elapsed.
+        assert!(cache.is_fresh(1, 10.033));
+        assert!(cache.is_fresh(1, 10.499));
+        assert_eq!(cache.current(), Some((first_id, &"f1")));
+
+        // A good frame never expires while the same file stays open (one still frame is enough).
+        assert!(cache.is_fresh(1, 10.5));
+        assert!(cache.is_fresh(1, 600.0));
+        cache.store(1, 10.5, Some("f2"));
+        let second_id = cache.current().unwrap().0;
+        assert_ne!(first_id, second_id);
+        assert_eq!(cache.current(), Some((second_id, &"f2")));
+
+        // Different open_serial or backwards clock invalidates immediately.
+        assert!(!cache.is_fresh(2, 10.6));
+        assert!(!cache.is_fresh(1, 10.4));
+
+        // Failed capture (None) is also held for 500 ms to avoid hammering mpv, returning None.
+        cache.store(2, 11.0, None);
+        assert!(cache.is_fresh(2, 11.1));
+        assert_eq!(cache.current(), None);
+        assert!(!cache.is_fresh(2, 11.5));
+
+        cache.clear();
+        assert!(!cache.is_fresh(2, 11.1));
+        assert_eq!(cache.current(), None);
+    }
 }

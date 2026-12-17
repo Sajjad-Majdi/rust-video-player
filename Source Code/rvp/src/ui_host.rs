@@ -7,13 +7,15 @@ use windows::core::{Interface, Result as WinResult};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_MAP_OPTIONS_READ,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_MAP_OPTIONS_READ,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
@@ -37,7 +39,11 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::Graphics::Gdi::{
+    CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+};
 
+use crate::engine::RawVideoFrame;
 use crate::ui_api::{PaintCx, PaintResult, Ui, UiData};
 
 const TRANSPARENT: D2D1_COLOR_F = D2D1_COLOR_F {
@@ -57,6 +63,8 @@ pub struct UiHost {
     dwrite: IDWriteFactory,
     swap_chain: IDXGISwapChain1,
     target_bitmap: Option<ID2D1Bitmap1>,
+    thumb_bmps: Option<(u32, u32, ID2D1Bitmap1, ID2D1Bitmap1)>,
+    thumb_video_bmp: Option<(u64, ID2D1Bitmap1)>,
     dcomp_device: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
     _dcomp_visual: IDCompositionVisual,
@@ -133,6 +141,8 @@ impl UiHost {
             dwrite,
             swap_chain,
             target_bitmap: None,
+            thumb_bmps: None,
+            thumb_video_bmp: None,
             dcomp_device,
             _dcomp_target: dcomp_target,
             _dcomp_visual: dcomp_visual,
@@ -199,6 +209,7 @@ impl UiHost {
             return Ok(());
         }
         self.dpi = dpi;
+        self.thumb_bmps = None;
         self.bind_backbuffer()
     }
 
@@ -228,6 +239,7 @@ impl UiHost {
         self.width_px = w;
         self.height_px = h;
         self.dpi = dpi;
+        self.thumb_bmps = None;
         self.bind_backbuffer()?;
         // Defer DirectComposition Commit until after the next Present so DWM never composes an
         // unpainted backbuffer and only one DWM commit runs per resize frame.
@@ -423,6 +435,255 @@ impl UiHost {
         write_rgba_png(out_path, w, h, &rgba).map_err(|e| format!("PNG write failed: {e}"))
     }
 
+    /// Release cached offscreen bitmaps used for iconic taskbar thumbnails.
+    pub fn clear_thumb_cache(&mut self) {
+        self.thumb_bmps = None;
+        self.thumb_video_bmp = None;
+    }
+
+    /// Render the current UI frame scaled into `out_w x out_h` pixels over an opaque `bg_rgb`
+    /// (`0x00RRGGBB`) background (and optional contain-fitted video frame underneath) and return
+    /// a 32-bit premultiplied BGRA top-down DIB section.
+    /// Caller owns the returned `HBITMAP` and must free it with `DeleteObject`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_dib(
+        &mut self,
+        out_w: u32,
+        out_h: u32,
+        bg_rgb: u32,
+        video_frame: Option<(u64, &RawVideoFrame)>,
+        ui: &mut dyn Ui,
+        st: &PlayerState,
+        data: UiData<'_>,
+        now: f64,
+    ) -> Result<HBITMAP, String> {
+        let w = out_w.max(1);
+        let h = out_h.max(1);
+        let (gpu_bmp, cpu_bmp) = self.acquire_offscreen_pair(w, h)?;
+        let video_bmp = match video_frame {
+            Some((id, frame)) => self
+                .acquire_thumb_video_bmp(id, frame)
+                .map(|b| (b, frame.width, frame.height)),
+            None => {
+                self.thumb_video_bmp = None;
+                None
+            }
+        };
+
+        let bg = D2D1_COLOR_F {
+            r: ((bg_rgb >> 16) & 0xFF) as f32 / 255.0,
+            g: ((bg_rgb >> 8) & 0xFF) as f32 / 255.0,
+            b: (bg_rgb & 0xFF) as f32 / 255.0,
+            a: 1.0,
+        };
+        let width_dip = self.width_dip();
+        let height_dip = self.height_dip();
+        let sx = w as f32 / self.width_px.max(1) as f32;
+        let sy = h as f32 / self.height_px.max(1) as f32;
+        let mut identity_xf = D2D1_BRUSH_PROPERTIES::default().transform;
+        identity_xf.M11 = 1.0;
+        identity_xf.M22 = 1.0;
+        let mut scale_xf = D2D1_BRUSH_PROPERTIES::default().transform;
+        scale_xf.M11 = sx;
+        scale_xf.M12 = 0.0;
+        scale_xf.M21 = 0.0;
+        scale_xf.M22 = sy;
+        scale_xf.M31 = 0.0;
+        scale_xf.M32 = 0.0;
+
+        let mut prev_xf = D2D1_BRUSH_PROPERTIES::default().transform;
+        unsafe {
+            self.d2d.GetTransform(&mut prev_xf);
+        }
+
+        let draw_res = (|| -> WinResult<()> {
+            unsafe {
+                self.d2d.SetTarget(&gpu_bmp);
+                self.d2d.BeginDraw();
+                self.d2d.Clear(Some(&bg));
+                if let Some((ref vbmp, fw, fh)) = video_bmp {
+                    if let Some((left, top, right, bottom)) = fit_frame_contain(fw, fh, w, h) {
+                        self.d2d.SetDpi(96.0, 96.0);
+                        self.d2d.SetTransform(&identity_xf);
+                        let dst = D2D_RECT_F {
+                            left,
+                            top,
+                            right,
+                            bottom,
+                        };
+                        self.d2d.DrawBitmap(
+                            vbmp,
+                            Some(&dst),
+                            1.0,
+                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                            None,
+                            None,
+                        );
+                    }
+                }
+                self.d2d.SetDpi(self.dpi, self.dpi);
+                self.d2d.SetTransform(&scale_xf);
+            }
+            let mut cx = PaintCx {
+                d2d: &self.d2d,
+                dwrite: &self.dwrite,
+                width: width_dip,
+                height: height_dip,
+                dpi: self.dpi,
+                data,
+            };
+            let _ = ui.paint(&mut cx, st, now);
+            unsafe { self.d2d.EndDraw(None, None) }
+        })();
+
+        // Always restore transform, DPI, and the swap-chain backbuffer target.
+        unsafe {
+            self.d2d.SetTransform(&prev_xf);
+            self.d2d.SetDpi(self.dpi, self.dpi);
+            if let Some(ref back) = self.target_bitmap {
+                self.d2d.SetTarget(back);
+            } else {
+                self.d2d.SetTarget(None);
+            }
+        }
+
+        draw_res.map_err(|e| format!("Offscreen DIB draw failed: {e}"))?;
+
+        unsafe {
+            cpu_bmp
+                .CopyFromBitmap(None, &gpu_bmp, None)
+                .map_err(|e| format!("CopyFromBitmap failed: {e}"))?;
+        }
+
+        let mapped = unsafe {
+            cpu_bmp
+                .Map(D2D1_MAP_OPTIONS_READ)
+                .map_err(|e| format!("Map failed: {e}"))?
+        };
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbmp = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) };
+        let hbmp = match hbmp {
+            Ok(b) if !bits.is_null() => b,
+            Ok(b) => {
+                unsafe {
+                    let _ = DeleteObject(b.into());
+                    let _ = cpu_bmp.Unmap();
+                }
+                return Err("CreateDIBSection returned null bits".into());
+            }
+            Err(e) => {
+                unsafe {
+                    let _ = cpu_bmp.Unmap();
+                }
+                return Err(format!("CreateDIBSection failed: {e}"));
+            }
+        };
+
+        let row_bytes = (w as usize) * 4;
+        let pitch = mapped.pitch as usize;
+        unsafe {
+            let dst_base = bits.cast::<u8>();
+            for y in 0..(h as usize) {
+                std::ptr::copy_nonoverlapping(
+                    mapped.bits.add(y * pitch),
+                    dst_base.add(y * row_bytes),
+                    row_bytes,
+                );
+            }
+            let _ = cpu_bmp.Unmap();
+        }
+        Ok(hbmp)
+    }
+
+    fn acquire_thumb_video_bmp(&mut self, id: u64, frame: &RawVideoFrame) -> Option<ID2D1Bitmap1> {
+        if let Some((cached_id, ref bmp)) = self.thumb_video_bmp {
+            if cached_id == id {
+                return Some(bmp.clone());
+            }
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            ..Default::default()
+        };
+        let bmp = unsafe {
+            self.d2d.CreateBitmap(
+                D2D_SIZE_U {
+                    width: frame.width,
+                    height: frame.height,
+                },
+                Some(frame.data.as_ptr().cast()),
+                frame.stride,
+                &props,
+            )
+        }
+        .ok()?;
+        self.thumb_video_bmp = Some((id, bmp.clone()));
+        Some(bmp)
+    }
+
+    fn acquire_offscreen_pair(&mut self, w: u32, h: u32) -> Result<(ID2D1Bitmap1, ID2D1Bitmap1), String> {
+        let cacheable = (w as u64) * (h as u64) <= 512 * 512;
+        if cacheable {
+            if let Some((cw, ch, ref gpu, ref cpu)) = self.thumb_bmps {
+                if cw == w && ch == h {
+                    return Ok((gpu.clone(), cpu.clone()));
+                }
+            }
+        }
+        let size = D2D_SIZE_U { width: w, height: h };
+        let pixel_format = D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        };
+        let gpu_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: pixel_format,
+            dpiX: self.dpi,
+            dpiY: self.dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
+        let gpu: ID2D1Bitmap1 = unsafe {
+            self.d2d
+                .CreateBitmap(size, None, 0, &gpu_props)
+                .map_err(|e| format!("CreateBitmap(target) failed: {e}"))?
+        };
+        let cpu_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: pixel_format,
+            dpiX: self.dpi,
+            dpiY: self.dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let cpu: ID2D1Bitmap1 = unsafe {
+            self.d2d
+                .CreateBitmap(size, None, 0, &cpu_props)
+                .map_err(|e| format!("CreateBitmap(cpu) failed: {e}"))?
+        };
+        if cacheable {
+            self.thumb_bmps = Some((w, h, gpu.clone(), cpu.clone()));
+        }
+        Ok((gpu, cpu))
+    }
+
     fn bind_backbuffer(&mut self) -> WinResult<()> {
         unsafe {
             self.d2d.SetTarget(None);
@@ -456,6 +717,8 @@ impl Drop for UiHost {
             self.d2d.SetTarget(None);
         }
         self.target_bitmap = None;
+        self.thumb_bmps = None;
+        self.thumb_video_bmp = None;
         if !self.frame_wait_handle.is_invalid() && !self.frame_wait_handle.0.is_null() {
             unsafe {
                 let _ = CloseHandle(self.frame_wait_handle);
@@ -611,9 +874,52 @@ fn crc32_chunks(parts: &[&[u8]]) -> u32 {
     !crc
 }
 
+/// Centered `(left, top, right, bottom)` pixel rectangle fitting `src_w x src_h` inside
+/// `dst_w x dst_h` while preserving aspect ratio (contain, letterbox/pillarbox).
+/// Returns `None` if any dimension is zero.
+pub fn fit_frame_contain(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<(f32, f32, f32, f32)> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    let (sw, sh) = (src_w as f64, src_h as f64);
+    let (dw, dh) = (dst_w as f64, dst_h as f64);
+    let scale = (dw / sw).min(dh / sh);
+    let fw = sw * scale;
+    let fh = sh * scale;
+    let left = ((dw - fw) * 0.5) as f32;
+    let top = ((dh - fh) * 0.5) as f32;
+    Some((left, top, (left as f64 + fw) as f32, (top as f64 + fh) as f32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_frame_contain_letterboxes_and_pillarboxes() {
+        let eq = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| {
+            (a.0 - b.0).abs() < 1e-3
+                && (a.1 - b.1).abs() < 1e-3
+                && (a.2 - b.2).abs() < 1e-3
+                && (a.3 - b.3).abs() < 1e-3
+        };
+        // Exact match.
+        assert!(eq(fit_frame_contain(1920, 1080, 320, 180).unwrap(), (0.0, 0.0, 320.0, 180.0)));
+        // Ultrawide in 16:9 -> letterboxed top and bottom.
+        assert!(eq(fit_frame_contain(2560, 1080, 320, 180).unwrap(), (0.0, 22.5, 320.0, 157.5)));
+        // Portrait 9:16 in 16:9 -> pillarboxed left and right.
+        assert!(eq(fit_frame_contain(1080, 1920, 320, 180).unwrap(), (109.375, 0.0, 210.625, 180.0)));
+        // Any zero dimension returns None.
+        assert_eq!(fit_frame_contain(0, 1080, 320, 180), None);
+        assert_eq!(fit_frame_contain(1920, 0, 320, 180), None);
+        assert_eq!(fit_frame_contain(1920, 1080, 0, 180), None);
+        assert_eq!(fit_frame_contain(1920, 1080, 320, 0), None);
+    }
 
     #[test]
     fn encodes_valid_png_header_and_iend() {

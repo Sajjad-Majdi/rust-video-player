@@ -1258,6 +1258,18 @@ fn scenes() -> Vec<(&'static str, fn(&mut Renderer) -> ())> {
             s.run(0.8);
             s.shot("10c_settings_midnight");
         }),
+        ("50_taskbar_vol", |r| {
+            let mut s = Sim::new(r, 1280.0, 720.0);
+            s.w.movie();
+            s.run(4.0);
+            s.ev(UiEvent::TaskbarVolume { volume: 64.0, muted: false, dir: 1 });
+            s.run(0.08);
+            s.shot("50a_taskbar_vol_rising");
+            s.run(0.5);
+            s.shot("50b_taskbar_vol_held");
+            s.run(1.5);
+            s.shot("50c_taskbar_vol_gone");
+        }),
         ("11_shortcuts", |r| {
             let mut s = Sim::new(r, 1280.0, 720.0);
             s.theme("plum");

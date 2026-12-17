@@ -156,6 +156,8 @@ pub struct MpvApi {
     pub mpv_set_option_string:
         unsafe extern "C" fn(*mut mpv_handle, *const c_char, *const c_char) -> c_int,
     pub mpv_command: unsafe extern "C" fn(*mut mpv_handle, *const *const c_char) -> c_int,
+    pub mpv_command_node:
+        unsafe extern "C" fn(*mut mpv_handle, *mut mpv_node, *mut mpv_node) -> c_int,
     pub mpv_command_async:
         unsafe extern "C" fn(*mut mpv_handle, u64, *const *const c_char) -> c_int,
     pub mpv_set_property:
@@ -258,6 +260,7 @@ impl MpvApi {
             mpv_terminate_destroy: load_sym(module, b"mpv_terminate_destroy\0")?,
             mpv_set_option_string: load_sym(module, b"mpv_set_option_string\0")?,
             mpv_command: load_sym(module, b"mpv_command\0")?,
+            mpv_command_node: load_sym(module, b"mpv_command_node\0")?,
             mpv_command_async: load_sym(module, b"mpv_command_async\0")?,
             mpv_set_property: load_sym(module, b"mpv_set_property\0")?,
             mpv_set_property_async: load_sym(module, b"mpv_set_property_async\0")?,
