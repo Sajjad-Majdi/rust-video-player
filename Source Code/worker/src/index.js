@@ -29,7 +29,7 @@ const MAX_LANGS = 4;
 const MAX_PER_SOURCE_LANG = 60;
 const MAX_NAMES = 12;
 // SubDL gives the key 2000 questions a day. One address gets a part of them, all together a little less than all.
-const DAY_PER_IP = 120;
+const DAY_PER_IP = 60;
 const DAY_TOTAL = 1900;
 
 // ISO code -> the language part of a subf2m address.

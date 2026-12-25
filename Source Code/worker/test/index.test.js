@@ -248,16 +248,16 @@ test('counts the day exactly, per address and in all', () => {
   const o = quota();
   let n = 0;
   while (o.take('d1', 'a', 2)) n++;
-  assert.equal(n, 60);
+  assert.equal(n, 30);
   assert.ok(o.take('d1', 'b', 2));
-  for (const w of 'cdefghijklmnopqrstuv') while (o.take('d1', w, 5));
+  for (let i = 0; i < 40; i++) while (o.take('d1', `w${i}`, 5));
   assert.ok(!o.take('d1', 'new', 5), 'all together');
   assert.ok(o.take('d2', 'a', 2), 'a new day');
 });
 
 test('a used up day stops SubDL only', async () => {
   const o = quota();
-  const env = { QUOTA: { getByName: () => ({ take: async (d, w, c) => o.take(d, w, c * 100) }) } };
+  const env = { QUOTA: { getByName: () => ({ take: async (d, w, c) => o.take(d, w, c * 50) }) } };
   const routes = [
     ['api.subdl.com', J({ status: true, results: [{ imdb_id: 'tt1', name: 'Film', year: 2019 }], subtitles: [sub()] })],
     ['/subtitles/film-2019/', () => new Response(page('Film', 2019, 'tt1', 'film-2019', [[77, 'Film.2019']]))]];
