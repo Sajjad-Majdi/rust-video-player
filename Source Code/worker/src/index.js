@@ -29,7 +29,7 @@ const MAX_LANGS = 4;
 const MAX_PER_SOURCE_LANG = 60;
 const MAX_NAMES = 12;
 // SubDL gives the key 2000 questions a day. One address gets a part of them, all together a little less than all.
-const DAY_PER_IP = 300;
+const DAY_PER_IP = 120;
 const DAY_TOTAL = 1900;
 
 // ISO code -> the language part of a subf2m address.
@@ -155,8 +155,18 @@ function lines(ctx, job) {
 
 function caller(request) {
   const ip = request.headers.get('cf-connecting-ip') || 'none';
-  // One home has a whole /64 of IPv6 addresses.
-  return ip.includes(':') ? ip.split(':').slice(0, 4).join(':') : ip;
+  if (!ip.includes(':')) return ip;
+  // An IPv4 address written as IPv6 counts as itself.
+  if (ip.includes('.')) return ip.slice(ip.lastIndexOf(':') + 1);
+  // One home has a whole /64 of IPv6 addresses: the first four groups, with '::' written out.
+  const [head, tail] = ip.toLowerCase().split('::');
+  const groups = head ? head.split(':') : [];
+  if (tail !== undefined) {
+    const rest = tail ? tail.split(':') : [];
+    while (groups.length + rest.length < 8) groups.push('0');
+    groups.push(...rest);
+  }
+  return groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':');
 }
 
 async function allowed(who, env) {

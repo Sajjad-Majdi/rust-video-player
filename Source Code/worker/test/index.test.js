@@ -193,6 +193,14 @@ test('limits requests', async () => {
   assert.deepEqual([r.status, r.asked.length], [429, 0]);
 });
 
+test('an IPv6 address counts with its whole /64', async () => {
+  const keys = [];
+  const env = { PER_IP: { limit: async ({ key }) => { keys.push(key); return { success: false }; } } };
+  const ips = ['2001:db8::1', '2001:db8::ffff:2', '2001:0db8:0000:0000:1:2:3:4', '2001:db8:0:1::1', '::ffff:192.0.2.7', '192.0.2.7'];
+  for (const ip of ips) await worker.fetch(new Request('https://w.test/v2/search?t=Film&l=fa', { headers: { 'cf-connecting-ip': ip } }), env, {});
+  assert.deepEqual(keys, ['2001:db8:0:0', '2001:db8:0:0', '2001:db8:0:0', '2001:db8:0:1', '192.0.2.7', '192.0.2.7']);
+});
+
 test('a fast language does not wait for a slow one, nor a source for the other', async () => {
   const old = globalThis.fetch;
   let free;
@@ -240,16 +248,16 @@ test('counts the day exactly, per address and in all', () => {
   const o = quota();
   let n = 0;
   while (o.take('d1', 'a', 2)) n++;
-  assert.equal(n, 150);
+  assert.equal(n, 60);
   assert.ok(o.take('d1', 'b', 2));
-  for (const w of 'cdefghij') while (o.take('d1', w, 5));
+  for (const w of 'cdefghijklmnopqrstuv') while (o.take('d1', w, 5));
   assert.ok(!o.take('d1', 'new', 5), 'all together');
   assert.ok(o.take('d2', 'a', 2), 'a new day');
 });
 
 test('a used up day stops SubDL only', async () => {
   const o = quota();
-  const env = { QUOTA: { getByName: () => ({ take: async (d, w, c) => o.take(d, w, c * 200) }) } };
+  const env = { QUOTA: { getByName: () => ({ take: async (d, w, c) => o.take(d, w, c * 100) }) } };
   const routes = [
     ['api.subdl.com', J({ status: true, results: [{ imdb_id: 'tt1', name: 'Film', year: 2019 }], subtitles: [sub()] })],
     ['/subtitles/film-2019/', () => new Response(page('Film', 2019, 'tt1', 'film-2019', [[77, 'Film.2019']]))]];
