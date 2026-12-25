@@ -743,6 +743,7 @@ fn run_headless_mpv_inner(
         ("config", "no"),
         ("load-scripts", "no"),
         ("ytdl", "no"),
+        ("access-references", "no"),
         ("osc", "no"),
         ("volume", "100"),
         ("replaygain", "no"),

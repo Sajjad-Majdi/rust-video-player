@@ -332,6 +332,8 @@ impl MpvEngine {
             ("cover-art-auto", "no"),
             ("autoload-files", "no"),
             ("ytdl", "no"),
+            // A file never makes mpv open other files or addresses (playlists, references).
+            ("access-references", "no"),
             ("osc", "no"),
             ("osd-level", "0"),
             ("osd-bar", "no"),
@@ -450,6 +452,10 @@ impl MpvEngine {
         start_seconds: Option<f64>,
         start_paused: bool,
     ) -> Result<(), String> {
+        if !is_network_path(path) && is_playlist_file(path) {
+            self.stop();
+            return Err("This file is a playlist, not a video".to_string());
+        }
         self.external_sub_origins.clear();
         self.external_sub_caches.clear();
         self.video_w = None;
@@ -1956,6 +1962,50 @@ pub fn resolve_subtitle_font(configured: &str) -> String {
         .clone()
 }
 
+/// True when the file starts like a playlist, an EDL or a CUE sheet: mpv would open what it names.
+fn is_playlist_file(path: &Path) -> bool {
+    use std::io::Read;
+    const HEAD: u64 = 4096;
+    let mut head = Vec::new();
+    let Ok(f) = std::fs::File::open(path) else {
+        return false;
+    };
+    if f.take(HEAD).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    is_playlist_head(&head, head.len() as u64 == HEAD)
+}
+
+fn is_playlist_head(head: &[u8], cut: bool) -> bool {
+    // mpv also reads UTF-16 playlists with a byte order mark.
+    let text = match head {
+        [0xFF, 0xFE, rest @ ..] | [0xFE, 0xFF, rest @ ..] => {
+            let le = head[0] == 0xFF;
+            let units: Vec<u16> = rest
+                .chunks_exact(2)
+                .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => String::from_utf8_lossy(head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head)).into_owned(),
+    };
+    let start = text.trim_start().to_ascii_lowercase();
+    if start.starts_with("#extm3u") || start.starts_with("[playlist]") || start.starts_with("# mpv edl") {
+        return true;
+    }
+    // A CUE sheet: every line is a CUE command (the last one may be cut off).
+    const CUE: &[&str] = &[
+        "rem", "catalog", "cdtextfile", "file", "flags", "index", "isrc", "performer", "postgap",
+        "pregap", "songwriter", "title", "track",
+    ];
+    let mut lines: Vec<&str> = start.lines().collect();
+    if cut {
+        lines.pop();
+    }
+    let mut words = lines.iter().filter_map(|l| l.split_whitespace().next()).peekable();
+    words.peek().is_some() && words.all(|w| CUE.contains(&w))
+}
+
 /// Returns true if `path` resides on a UNC share or mapped network drive (`DRIVE_REMOTE`).
 pub(crate) fn is_network_path(path: &Path) -> bool {
     let s = path.to_string_lossy();
@@ -1996,6 +2046,25 @@ pub fn map_mpv_error(code: c_int) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn playlists_are_told_from_media() {
+        let yes: &[&[u8]] = &[
+            b"#EXTM3U\n\\\\host\\share\\a.mp4\n",
+            b"\xEF\xBB\xBF\r\n#extm3u\r\n",
+            b"\xFF\xFE#\0E\0X\0T\0M\x003\0U\0",
+            b"[playlist]\nFile1=x",
+            b"# mpv EDL v0\nx.mp4\n",
+            b"REM GENRE Pop\r\nFILE \"a.wav\" WAVE\r\n  TRACK 01 AUDIO\r\n    INDEX 01 00:00:00\r\n",
+        ];
+        for h in yes {
+            assert!(super::is_playlist_head(h, false), "{h:?}");
+        }
+        let no: &[&[u8]] = &[b"", b"\x1A\x45\xDF\xA3\x01\0\0", b"\0\0\0\x20ftypisom", b"RIFF\0\0\0\0WAVE", b"ID3\x04\0", b"title of a text file\nand more"];
+        for h in no {
+            assert!(!super::is_playlist_head(h, false), "{h:?}");
+        }
+    }
+
     use super::*;
 
     #[test]
