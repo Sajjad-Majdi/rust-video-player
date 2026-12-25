@@ -186,7 +186,10 @@ fn download_and_extract<F>(
 where
     F: FnMut(FetchPhase),
 {
-    let override_url = env::var(ENGINE_URL_ENV).ok();
+    // A test variable: read in debug and test builds only.
+    let override_url = env::var(ENGINE_URL_ENV)
+        .ok()
+        .filter(|_| cfg!(any(test, debug_assertions)));
     let (urls, allow_local_http) = resolve_urls(override_url.as_deref());
     let tmp_path = env::temp_dir().join(format!("rvp-engine-{}.exe", std::process::id()));
     let _cleanup = TempFileGuard(tmp_path.clone());

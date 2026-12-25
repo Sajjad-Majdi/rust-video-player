@@ -1,6 +1,9 @@
 //! Built-in updates with small (exe-only) and full installers.
 //!
-//! - Reads `MANIFEST_URL` (key `"vp"`), overridden by `RVP_UPDATE_URL` for tests (`http://127.0.0.1` only).
+//! - Reads `MANIFEST_URL` (key `"vp"`), overridden by `RVP_UPDATE_URL` in debug and test builds only.
+//! - A package is offered only with `size`, `sha256` and a `sig` by our key (sigcheck.rs, names `vp.small`/`vp.full`).
+//! - The setup is saved in a randomly named folder and held against writing and deleting from the hash check until
+//!   it has been started. An elevated app does not update.
 //! - Local builds without compile-time `RVP_BUILD` stay `UpdatePhase::Off` and never touch the network
 //!   (unless `RVP_UPDATE_URL` is set for tests).
 //! - Background check runs 8 s after start and every 12 h on a single worker thread sleeping on a Condvar.
@@ -11,6 +14,7 @@ use std::env;
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
@@ -27,8 +31,14 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash,
     BCryptHashData, BCryptOpenAlgorithmProvider, BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE,
-    BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCRYPT_SHA256_ALGORITHM,
+    BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCRYPT_SHA256_ALGORITHM, BCryptGenRandom,
+    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
 };
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenElevationType, TokenElevationTypeFull, TOKEN_QUERY,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::subs::net::{self, NetError};
@@ -87,6 +97,8 @@ pub struct ManifestEntry {
     pub notes: Vec<String>,
     pub small: Option<(PackageSpec, String)>, // (pkg, expected engine sha256)
     pub full: Option<PackageSpec>,
+    /// A package was left out because it is not signed with our key.
+    pub unverified: bool,
 }
 
 /// Resolved update offer ready to display or download.
@@ -287,6 +299,7 @@ pub fn clean_update_dir(data_dir: &Path) {
         if let Ok(rd) = fs::read_dir(&dir) {
             for entry in rd.flatten() {
                 let _ = fs::remove_file(entry.path());
+                let _ = fs::remove_dir_all(entry.path());
             }
         }
         let _ = fs::remove_dir(&dir);
@@ -337,9 +350,75 @@ pub fn spawn_installer(installer: &Path, hidden: bool, reopen: bool) -> Result<(
         }
     }
     cmd.raw_arg(&raw);
-    cmd.spawn()
+    // Only the file that passed the check, still held: no one could have changed it since.
+    let mut lock = held();
+    if !lock.as_ref().is_some_and(|(p, _)| p == installer) {
+        return Err("The update could not be verified".to_string());
+    }
+    let started = cmd.spawn();
+    *lock = None;
+    started
         .map(|_| ())
         .map_err(|_| "Could not start the update installer.".to_string())
+}
+
+/// The downloaded setup, open so that others can only read it.
+static HELD: Mutex<Option<(PathBuf, File)>> = Mutex::new(None);
+
+fn held() -> std::sync::MutexGuard<'static, Option<(PathBuf, File)>> {
+    HELD.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Open the setup so that no one can write, delete or rename it, then check its size and hash through that handle.
+fn lock_checked(path: &Path, pkg: &PackageSpec) -> Option<File> {
+    const FILE_SHARE_READ: u32 = 1;
+    let mut f = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).ok()?;
+    let mut hasher = Sha256Hasher::new().ok()?;
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        hasher.update(&buf[..n]).ok()?;
+    }
+    (size == pkg.size && hasher.finish_hex().ok()?.eq_ignore_ascii_case(&pkg.sha256)).then_some(f)
+}
+
+/// A new folder with a random name under `base`.
+fn new_update_dir(base: &Path) -> Option<PathBuf> {
+    let mut b = [0u8; 16];
+    if !unsafe { BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_ok() {
+        return None;
+    }
+    fs::create_dir_all(base).ok()?;
+    let dir = base.join(to_hex_lower(&b));
+    fs::create_dir(&dir).ok()?;
+    Some(dir)
+}
+
+/// The process has the rights of "Run as administrator" (and could also run without them).
+fn elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut kind = 0i32;
+        let mut got = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevationType,
+            Some(&mut kind as *mut i32 as *mut c_void),
+            4,
+            &mut got,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && kind == TokenElevationTypeFull.0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -522,7 +601,12 @@ fn run_check(
     let engine_hash = hash_installed_engine();
     let Some(offer) = choose_offer(&entry, engine_hash.as_deref()) else {
         if manual {
-            push_event(events, hwnd_raw, notify_msg, UpdateEvent::UpToDate);
+            let ev = if entry.unverified {
+                UpdateEvent::CheckFailed("The update could not be verified".into())
+            } else {
+                UpdateEvent::UpToDate
+            };
+            push_event(events, hwnd_raw, notify_msg, ev);
         }
         return;
     };
@@ -539,8 +623,12 @@ fn run_download(
     hwnd_raw: isize,
     notify_msg: u32,
 ) {
-    let dir = data_dir.join(UPDATE_DIR_NAME);
-    if fs::create_dir_all(&dir).is_err() {
+    if elevated() {
+        let msg = "Restart without administrator rights to update".to_string();
+        push_event(events, hwnd_raw, notify_msg, UpdateEvent::DownloadFailed(msg));
+        return;
+    }
+    let Some(dir) = new_update_dir(&data_dir.join(UPDATE_DIR_NAME)) else {
         push_event(
             events,
             hwnd_raw,
@@ -548,7 +636,7 @@ fn run_download(
             UpdateEvent::DownloadFailed("Could not prepare the update folder.".into()),
         );
         return;
-    }
+    };
 
     let mut last_err = "Could not download the update.".to_string();
 
@@ -564,6 +652,7 @@ fn run_download(
         let final_path = dir.join(&name);
         let part_path = dir.join(format!("{name}.part"));
         let _ = fs::remove_file(&part_path);
+        let _ = fs::remove_file(&final_path);
 
         match download_one_url(
             url,
@@ -576,18 +665,25 @@ fn run_download(
             notify_msg,
         ) {
             Ok(()) => {
-                let _ = fs::remove_file(&final_path);
                 if fs::rename(&part_path, &final_path).is_ok() {
-                    push_event(
-                        events,
-                        hwnd_raw,
-                        notify_msg,
-                        UpdateEvent::Downloaded(final_path),
-                    );
-                    return;
+                    match lock_checked(&final_path, &offer.pkg) {
+                        Some(lock) => {
+                            *held() = Some((final_path.clone(), lock));
+                            push_event(
+                                events,
+                                hwnd_raw,
+                                notify_msg,
+                                UpdateEvent::Downloaded(final_path),
+                            );
+                            return;
+                        }
+                        None => last_err = "The update could not be verified".into(),
+                    }
+                } else {
+                    last_err = "Could not save the downloaded update.".into();
                 }
                 let _ = fs::remove_file(&part_path);
-                last_err = "Could not save the downloaded update.".into();
+                let _ = fs::remove_file(&final_path);
             }
             Err(DownloadErr::Cancelled) => {
                 let _ = fs::remove_file(&part_path);
@@ -733,6 +829,9 @@ fn push_event(
 // ---------------------------------------------------------------------------
 
 fn test_override_url() -> Option<String> {
+    if !cfg!(any(test, debug_assertions)) {
+        return None;
+    }
     env::var(UPDATE_URL_ENV)
         .ok()
         .map(|s| s.trim().to_string())
@@ -821,7 +920,7 @@ fn parse_package(val: &Value, is_small: bool, allow_local_http: bool) -> Option<
     if !is_valid_sha256_hex(&sha256) {
         return None;
     }
-    let size = obj.get("size").and_then(Value::as_u64).unwrap_or(0);
+    let size = obj.get("size").and_then(Value::as_u64).filter(|&n| n > 0)?;
     Some(PackageSpec {
         urls,
         size,
@@ -835,6 +934,16 @@ pub fn parse_manifest_entry(
     manifest_json: &str,
     key: &str,
     allow_local_http: bool,
+) -> Result<Option<ManifestEntry>, String> {
+    parse_entry_with(manifest_json, key, allow_local_http, crate::sigcheck::verify)
+}
+
+/// `parse_manifest_entry` with the signature check given (tests of the rest have no signed entries).
+fn parse_entry_with(
+    manifest_json: &str,
+    key: &str,
+    allow_local_http: bool,
+    verify: fn(&str, &str, u64, &str, &str) -> bool,
 ) -> Result<Option<ManifestEntry>, String> {
     let root: Value = serde_json::from_str(manifest_json)
         .map_err(|_| "The update information could not be read.".to_string())?;
@@ -865,16 +974,25 @@ pub fn parse_manifest_entry(
         })
         .unwrap_or_default();
 
+    let signed_version = format!("{version}+{build}");
+    let mut unverified = false;
+    let mut signed = |name: &str, val: &Value, pkg: &PackageSpec| {
+        let sig = val.get("sig").and_then(Value::as_str).unwrap_or("");
+        let ok = verify(&format!("{key}.{name}"), &signed_version, pkg.size, &pkg.sha256, sig);
+        unverified |= !ok;
+        ok
+    };
+
     let small = entry.get("small").and_then(|sv| {
-        let pkg = parse_package(sv, true, allow_local_http)?;
+        let pkg = parse_package(sv, true, allow_local_http).filter(|p| signed("small", sv, p))?;
         let engine = sv.get("engine").and_then(Value::as_str)?.trim().to_ascii_lowercase();
         is_valid_sha256_hex(&engine).then_some((pkg, engine))
     });
     let full = entry
         .get("full")
-        .and_then(|fv| parse_package(fv, false, allow_local_http));
+        .and_then(|fv| parse_package(fv, false, allow_local_http).filter(|p| signed("full", fv, p)));
 
-    if small.is_none() && full.is_none() {
+    if small.is_none() && full.is_none() && !unverified {
         return Ok(None);
     }
 
@@ -884,6 +1002,7 @@ pub fn parse_manifest_entry(
         notes,
         small,
         full,
+        unverified,
     }))
 }
 
@@ -918,7 +1037,7 @@ pub fn offer_from(
     installed_engine_sha256: Option<&str>,
     allow_local_http: bool,
 ) -> Result<Option<UpdateOffer>, String> {
-    let Some(entry) = parse_manifest_entry(manifest_json, MANIFEST_KEY, allow_local_http)? else {
+    let Some(entry) = parse_entry_with(manifest_json, MANIFEST_KEY, allow_local_http, |_, _, _, _, _| true)? else {
         return Ok(None);
     };
     if !is_newer(&entry.version, entry.build, current_ver, current_build) {
@@ -1078,6 +1197,45 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    #[test]
+    fn unsigned_packages_are_not_offered() {
+        let e = parse_manifest_entry(&sample_manifest(), MANIFEST_KEY, false)
+            .unwrap()
+            .unwrap();
+        assert!(e.small.is_none() && e.full.is_none() && e.unverified);
+        assert_eq!(choose_offer(&e, Some(H_ENGINE)), None);
+    }
+
+    /// The held file cannot be changed or removed, and it still starts.
+    #[test]
+    fn a_held_setup_starts_and_cannot_be_swapped() {
+        let base = env::temp_dir().join(format!("rvp_update_test_{}", std::process::id()));
+        let dir = new_update_dir(&base).unwrap();
+        let path = dir.join("held-setup.exe");
+        fs::copy(env::current_exe().unwrap(), &path).unwrap();
+        let mut pkg = PackageSpec {
+            urls: vec![],
+            size: fs::metadata(&path).unwrap().len(),
+            sha256: "0".repeat(64),
+            is_small: true,
+        };
+        assert!(lock_checked(&path, &pkg).is_none());
+        pkg.sha256 = sha256_file(&path).unwrap();
+        let lock = lock_checked(&path, &pkg).unwrap();
+        assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
+        assert!(fs::remove_file(&path).is_err());
+        assert!(fs::rename(&dir, base.join("moved")).is_err());
+        let run = ProcessCommand::new(&path)
+            .arg("--list")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(run.success());
+        drop(lock);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

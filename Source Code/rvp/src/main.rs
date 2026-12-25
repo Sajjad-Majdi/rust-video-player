@@ -16,6 +16,7 @@ mod touchpad;
 mod ui;
 mod ui_api;
 mod ui_host;
+mod sigcheck;
 mod update;
 
 use std::env;
