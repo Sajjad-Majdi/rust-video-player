@@ -184,8 +184,7 @@ unsafe impl Send for MpvApi {}
 impl MpvApi {
     /// Locate and load `libmpv-2.dll` (or `mpv-2.dll`) at runtime:
     /// 1. `RVP_MPV_DLL` env override if set
-    /// 2. Next to the current executable
-    /// 3. Standard Windows DLL search path
+    /// 2. Next to the current executable (never the Windows DLL search path)
     pub fn load_default() -> Result<Self, LoadError> {
         let mut candidates: Vec<PathBuf> = Vec::with_capacity(5);
 
@@ -201,10 +200,6 @@ impl MpvApi {
                     candidates.push(dir.join(name));
                 }
             }
-        }
-
-        for name in MPV_DLL_NAMES {
-            candidates.push(PathBuf::from(name));
         }
 
         Self::load_from_candidates(&candidates)
